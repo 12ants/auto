@@ -149,6 +149,11 @@ on:
         required: false
         default: 'gh-pages'
         type: string
+      auto_sign:
+        description: 'Automatically self-sign/ad-hoc sign apps when platform signing secrets are not provided'
+        required: false
+        default: true
+        type: boolean
     secrets:
       ANDROID_KEYSTORE_BASE64:
         description: 'Base64-encoded Android release keystore (.jks / .keystore)'
@@ -161,6 +166,12 @@ on:
         required: false
       ANDROID_KEY_PASSWORD:
         description: 'Password for the signing key (defaults to ANDROID_KEYSTORE_PASSWORD if unset)'
+        required: false
+      WINDOWS_CERTIFICATE:
+        description: 'Base64-encoded Windows code signing .pfx certificate'
+        required: false
+      WINDOWS_CERTIFICATE_PASSWORD:
+        description: 'Password for WINDOWS_CERTIFICATE'
         required: false
       TAURI_SIGNING_PRIVATE_KEY:
         description: 'Private key for signing Tauri updater bundles'
@@ -229,6 +240,7 @@ jobs:
       app_name: ${{ steps.ensure-tauri.outputs.app_name }}
       app_version: ${{ steps.ensure-tauri.outputs.app_version }}
       generated_tauri: ${{ steps.ensure-tauri.outputs.generated }}
+      auto_sign: ${{ steps.plan.outputs.auto_sign }}
       desktop_matrix: ${{ steps.plan.outputs.desktop_matrix }}
       build_desktop: ${{ steps.plan.outputs.build_desktop }}
       build_android: ${{ steps.plan.outputs.build_android }}
@@ -255,6 +267,7 @@ jobs:
           INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
           INPUT_RELEASE_DRAFT: ${{ inputs.release_draft }}
           INPUT_PUBLISH_PAGES: ${{ inputs.publish_pages }}
+          INPUT_AUTO_SIGN: ${{ inputs.auto_sign }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -393,10 +406,17 @@ jobs:
             RELEASE_NAME=''
           fi
 
+          if [ "$EVENT_NAME" = 'workflow_call' ] && [ "$INPUT_AUTO_SIGN" = 'false' ]; then
+            AUTO_SIGN='false'
+          else
+            AUTO_SIGN='true'
+          fi
+
           MATRIX_JSON="$(jq -c --argjson include "$DESKTOP_ENTRIES" '{include: $include}' <<< '{}')"
 
           {
             echo "project_path=$PROJECT_PATH"
+            echo "auto_sign=$AUTO_SIGN"
             echo "desktop_matrix=$MATRIX_JSON"
             echo "build_desktop=$BUILD_DESKTOP"
             echo "build_android=$BUILD_ANDROID"
@@ -1042,27 +1062,168 @@ jobs:
               ;;
           esac
 
-      - name: Configure macOS signing (with ad-hoc fallback)
+      - name: Configure macOS signing (auto ad-hoc by default)
         if: runner.os == 'macOS'
         shell: bash
         env:
+          AUTO_SIGN: ${{ needs.prepare.outputs.auto_sign }}
           CERT: ${{ secrets.APPLE_CERTIFICATE }}
           IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
-          if [ -z "$CERT" ] && [ -z "$IDENTITY" ]; then
-            echo "::notice::No macOS signing certificate configured; falling back to ad-hoc signing (APPLE_SIGNING_IDENTITY='-')."
-            echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
-          elif [ -n "$IDENTITY" ]; then
+          if [ -n "$IDENTITY" ]; then
             echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          elif [ -z "$CERT" ] && [ "$AUTO_SIGN" = 'true' ]; then
+            echo "::notice::No macOS signing certificate configured; auto-signing with ad-hoc identity (APPLE_SIGNING_IDENTITY='-')."
+            echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+          fi
+
+      - name: Configure Windows signing (auto self-signed by default)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: ${{ needs.prepare.outputs.project_path }}
+        env:
+          AUTO_SIGN: ${{ needs.prepare.outputs.auto_sign }}
+          APP_NAME: ${{ needs.prepare.outputs.app_name }}
+          WIN_CERT_B64: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WIN_CERT_PW: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $tauriDir = Join-Path (Get-Location) 'src-tauri'
+          $mainConf = Join-Path $tauriDir 'tauri.conf.json'
+          $winConf = Join-Path $tauriDir 'tauri.windows.conf.json'
+
+          $thumbprint = ''
+          $timestampUrl = $null
+
+          if (-not [string]::IsNullOrWhiteSpace($env:WIN_CERT_B64)) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP 'windows-codesign.pfx'
+            $bytes = [Convert]::FromBase64String(($env:WIN_CERT_B64 -replace '\s', ''))
+            [IO.File]::WriteAllBytes($pfxPath, $bytes)
+            if (-not [string]::IsNullOrEmpty($env:WIN_CERT_PW)) {
+              $secPw = ConvertTo-SecureString -String $env:WIN_CERT_PW -Force -AsPlainText
+              $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $secPw
+            } else {
+              $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My
+            }
+            $thumbprint = $cert.Thumbprint
+            $timestampUrl = 'http://timestamp.digicert.com'
+            Write-Host "Imported Windows signing certificate (thumbprint: $thumbprint)."
+          } elseif ($env:AUTO_SIGN -eq 'true') {
+            $alreadyConfigured = $false
+            foreach ($cfgPath in @($mainConf, $winConf)) {
+              if (Test-Path $cfgPath) {
+                try {
+                  $cfg = Get-Content -Raw $cfgPath | ConvertFrom-Json
+                  if ($cfg.bundle -and $cfg.bundle.windows -and ($cfg.bundle.windows.certificateThumbprint -or $cfg.bundle.windows.signCommand)) {
+                    $alreadyConfigured = $true
+                  }
+                } catch {}
+              }
+            }
+            if ($alreadyConfigured) {
+              Write-Host 'Windows signing is already configured in Tauri config; keeping existing settings.'
+              exit 0
+            }
+
+            $safeCn = ($env:APP_NAME -replace '[,=+<>#;"\\]', '').Trim()
+            if ([string]::IsNullOrWhiteSpace($safeCn)) { $safeCn = 'TauriApp' }
+            $cert = New-SelfSignedCertificate `
+              -Type CodeSigningCert `
+              -Subject "CN=$safeCn" `
+              -CertStoreLocation Cert:\CurrentUser\My `
+              -HashAlgorithm SHA256 `
+              -KeyExportPolicy Exportable `
+              -NotAfter (Get-Date).AddYears(5)
+            $thumbprint = $cert.Thumbprint
+            Write-Host "::notice::No WINDOWS_CERTIFICATE configured; auto-signing Windows installers with an ephemeral self-signed SHA-256 certificate (thumbprint: $thumbprint)."
+          } else {
+            exit 0
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($thumbprint)) {
+            $env:WIN_SIGN_THUMBPRINT = $thumbprint
+            $env:WIN_SIGN_TIMESTAMP = if ($timestampUrl) { $timestampUrl } else { '' }
+            node -e '
+              const fs = require("node:fs");
+              const path = require("node:path");
+              const winConf = path.join(process.cwd(), "src-tauri", "tauri.windows.conf.json");
+              let data = {};
+              if (fs.existsSync(winConf)) {
+                try { data = JSON.parse(fs.readFileSync(winConf, "utf8")); } catch {}
+              }
+              data.bundle = data.bundle || {};
+              data.bundle.windows = data.bundle.windows || {};
+              data.bundle.windows.certificateThumbprint = process.env.WIN_SIGN_THUMBPRINT;
+              data.bundle.windows.digestAlgorithm = "sha256";
+              if (process.env.WIN_SIGN_TIMESTAMP) {
+                data.bundle.windows.timestampUrl = process.env.WIN_SIGN_TIMESTAMP;
+                data.bundle.windows.tsp = true;
+              }
+              fs.mkdirSync(path.dirname(winConf), { recursive: true });
+              fs.writeFileSync(winConf, JSON.stringify(data, null, 2) + "\n", "utf8");
+            '
+          }
+
+      - name: Configure Tauri updater signing (auto-fallback if updater enabled)
+        shell: bash
+        working-directory: ${{ needs.prepare.outputs.project_path }}
+        env:
+          AUTO_SIGN: ${{ needs.prepare.outputs.auto_sign }}
+          UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATER_PW: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "$UPDATER_KEY" ]; then
+            {
+              echo "TAURI_SIGNING_PRIVATE_KEY<<TAURI_KEY_EOF"
+              printf '%s\n' "$UPDATER_KEY"
+              echo "TAURI_KEY_EOF"
+            } >> "$GITHUB_ENV"
+            if [ -n "$UPDATER_PW" ]; then
+              echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$UPDATER_PW" >> "$GITHUB_ENV"
+            fi
+            exit 0
+          fi
+
+          if [ "$AUTO_SIGN" != 'true' ]; then
+            exit 0
+          fi
+
+          NEEDS_UPDATER="$(node -e '
+            const fs = require("node:fs");
+            for (const p of ["src-tauri/tauri.conf.json", "tauri.conf.json"]) {
+              if (fs.existsSync(p)) {
+                try {
+                  const c = JSON.parse(fs.readFileSync(p, "utf8"));
+                  const v = c && c.bundle && c.bundle.createUpdaterArtifacts;
+                  if (v === true || v === "v1Compatible") { console.log("true"); process.exit(0); }
+                } catch {}
+              }
+            }
+            console.log("false");
+          ')"
+
+          if [ "$NEEDS_UPDATER" = 'true' ]; then
+            KEY_FILE="$RUNNER_TEMP/tauri-updater.key"
+            npx -y @tauri-apps/cli@latest signer generate --ci -w "$KEY_FILE" >/dev/null
+            if [ -f "$KEY_FILE" ]; then
+              {
+                echo "TAURI_SIGNING_PRIVATE_KEY<<TAURI_KEY_EOF"
+                cat "$KEY_FILE"
+                echo ""
+                echo "TAURI_KEY_EOF"
+              } >> "$GITHUB_ENV"
+              echo "::notice::createUpdaterArtifacts is enabled without TAURI_SIGNING_PRIVATE_KEY; generated an ephemeral updater signing key."
+            fi
           fi
 
       - name: Build Tauri desktop app
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -1328,10 +1489,13 @@ jobs:
             cargo tauri android init --ci --skip-targets-install
           fi
 
-      - name: Configure Android signing (with auto-Gradle wiring)
+      - name: Configure Android signing (auto self-signed by default)
         shell: bash
         working-directory: ${{ needs.prepare.outputs.project_path }}
         env:
+          AUTO_SIGN: ${{ needs.prepare.outputs.auto_sign }}
+          APP_NAME: ${{ needs.prepare.outputs.app_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -1339,20 +1503,40 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::notice::ANDROID_KEYSTORE_BASE64 not set; building unsigned Android release artifacts."
+          KEYSTORE_PATH="$RUNNER_TEMP/upload-keystore.jks"
+
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            if [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is set, but ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS are also required."
+              exit 1
+            fi
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH"
+            EFFECTIVE_KEY_PASSWORD="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+          elif [ "$AUTO_SIGN" = 'true' ]; then
+            KEY_ALIAS="release"
+            KEYSTORE_PASSWORD="$(openssl rand -hex 16)"
+            EFFECTIVE_KEY_PASSWORD="$KEYSTORE_PASSWORD"
+            SAFE_CN="$(printf '%s' "${APP_NAME:-TauriApp}" | tr -cd 'A-Za-z0-9 ._-' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            SAFE_ORG="$(printf '%s' "${REPO_OWNER:-GitHub}" | tr -cd 'A-Za-z0-9 ._-' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            [ -z "$SAFE_CN" ] && SAFE_CN="TauriApp"
+            [ -z "$SAFE_ORG" ] && SAFE_ORG="GitHub"
+
+            rm -f "$KEYSTORE_PATH"
+            keytool -genkeypair -noprompt \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype PKCS12 \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -alias "$KEY_ALIAS" \
+              -storepass "$KEYSTORE_PASSWORD" \
+              -keypass "$EFFECTIVE_KEY_PASSWORD" \
+              -dname "CN=${SAFE_CN}, O=${SAFE_ORG}"
+            echo "::notice::ANDROID_KEYSTORE_BASE64 not set; auto-generated an ephemeral self-signed release keystore so APK/AAB builds are signed and directly installable. Set ANDROID_KEYSTORE_BASE64 for persistent Play Store signatures."
+          else
+            echo "::notice::ANDROID_KEYSTORE_BASE64 not set and auto_sign is disabled; building unsigned Android release artifacts."
             exit 0
           fi
-
-          if [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ]; then
-            echo "::error::ANDROID_KEYSTORE_BASE64 is set, but ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS are also required."
-            exit 1
-          fi
-
-          KEYSTORE_PATH="$RUNNER_TEMP/upload-keystore.jks"
-          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH"
-
-          EFFECTIVE_KEY_PASSWORD="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
 
           cat > src-tauri/gen/android/keystore.properties <<EOF
           keyAlias=${KEY_ALIAS}
@@ -1614,10 +1798,11 @@ jobs:
               ;;
           esac
 
-      - name: Configure iOS signing (with unsigned IPA fallback)
+      - name: Configure iOS signing (auto ad-hoc by default)
         id: ios-signing
         shell: bash
         env:
+          AUTO_SIGN: ${{ needs.prepare.outputs.auto_sign }}
           IOS_ARGS_INPUT: ${{ inputs.ios_args }}
           API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
@@ -1663,14 +1848,22 @@ jobs:
             IS_NON_IPA='true'
           fi
 
+          AD_HOC_SIGN='false'
           if [ "$HAS_SIGNING" = 'false' ] && ! printf '%s' "$FINAL_ARGS" | grep -Eq '(--no-sign|-sim\b)'; then
-            echo "::notice::No iOS signing credentials configured; falling back to unsigned IPA build (--no-sign)."
             FINAL_ARGS="${FINAL_ARGS:+$FINAL_ARGS }--no-sign"
+          fi
+
+          if [ "$HAS_SIGNING" = 'false' ] && [ "$IS_NON_IPA" = 'false' ] && [ "$AUTO_SIGN" = 'true' ]; then
+            AD_HOC_SIGN='true'
+            echo "::notice::No Apple iOS signing credentials configured; building IPA with --no-sign and auto ad-hoc signing Payload/*.app via codesign."
+          elif [ "$HAS_SIGNING" = 'false' ]; then
+            echo "::notice::No Apple iOS signing credentials configured; building unsigned iOS artifact."
           fi
 
           {
             echo "has_signing=$HAS_SIGNING"
             echo "is_non_ipa=$IS_NON_IPA"
+            echo "ad_hoc_sign=$AD_HOC_SIGN"
             echo "ios_args=$FINAL_ARGS"
           } >> "$GITHUB_OUTPUT"
 
@@ -1700,14 +1893,15 @@ jobs:
           elif [ "$PM" = 'npm' ]; then
             npx --no-install tauri ios init --ci --skip-targets-install || npx -y @tauri-apps/cli ios init --ci --skip-targets-install
           else
-            if ! cargo tauri --version >/dev/null 2>&1; then
-              cargo install tauri-cli --locked
+            if cargo tauri --version >/dev/null 2>&1; then
+              cargo tauri ios init --ci --skip-targets-install
+            else
+              npx -y @tauri-apps/cli@latest ios init --ci --skip-targets-install
             fi
-            cargo tauri ios init --ci --skip-targets-install
           fi
 
       - name: Build Tauri iOS app (IPA)
-        if: steps.ios-signing.outputs.is_non_ipa == 'false'
+        if: steps.ios-signing.outputs.is_non_ipa == 'false' && steps.ios-signing.outputs.ad_hoc_sign == 'false'
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1728,6 +1922,85 @@ jobs:
           uploadWorkflowArtifacts: true
           workflowArtifactNamePattern: '[name]_[version]_[platform]_[arch]_[bundle]'
           retryAttempts: 2
+
+      - name: Build and ad-hoc sign Tauri iOS app (IPA)
+        if: steps.ios-signing.outputs.ad_hoc_sign == 'true'
+        shell: bash
+        working-directory: ${{ needs.prepare.outputs.project_path }}
+        env:
+          PM: ${{ steps.detect.outputs.package_manager }}
+          TAURI_SCRIPT: ${{ inputs.tauri_script }}
+          IOS_ARGS: ${{ steps.ios-signing.outputs.ios_args }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          if [ -n "$TAURI_SCRIPT" ]; then
+            $TAURI_SCRIPT ios build $IOS_ARGS
+          elif [ "$PM" = 'pnpm' ]; then
+            pnpm exec tauri ios build $IOS_ARGS || pnpm dlx @tauri-apps/cli ios build $IOS_ARGS
+          elif [ "$PM" = 'yarn' ]; then
+            yarn tauri ios build $IOS_ARGS || npx -y @tauri-apps/cli ios build $IOS_ARGS
+          elif [ "$PM" = 'bun' ]; then
+            bunx tauri ios build $IOS_ARGS || bunx @tauri-apps/cli ios build $IOS_ARGS
+          elif [ "$PM" = 'npm' ]; then
+            npx --no-install tauri ios build $IOS_ARGS || npx -y @tauri-apps/cli ios build $IOS_ARGS
+          else
+            if cargo tauri --version >/dev/null 2>&1; then
+              cargo tauri ios build $IOS_ARGS
+            else
+              npx -y @tauri-apps/cli@latest ios build $IOS_ARGS
+            fi
+          fi
+
+          OUT_DIR="$RUNNER_TEMP/ios-adhoc"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          FOUND_IPAS=0
+          for ipa in src-tauri/gen/apple/build/*/*.ipa; do
+            [ -f "$ipa" ] || continue
+            FOUND_IPAS=$((FOUND_IPAS + 1))
+            base="$(basename "$ipa")"
+            WORK_DIR="$(mktemp -d)"
+            unzip -q "$ipa" -d "$WORK_DIR"
+            for app_bundle in "$WORK_DIR"/Payload/*.app; do
+              [ -d "$app_bundle" ] || continue
+              codesign --force --deep --sign - "$app_bundle" || echo "::warning::Ad-hoc codesign failed for $app_bundle; keeping original binary."
+            done
+            (cd "$WORK_DIR" && zip -qry "$OUT_DIR/$base" Payload)
+            rm -rf "$WORK_DIR"
+            echo "Packaged ad-hoc signed IPA: $OUT_DIR/$base"
+          done
+
+          if [ "$FOUND_IPAS" -eq 0 ]; then
+            echo "::error::No .ipa files were produced under src-tauri/gen/apple/build/*/"
+            exit 1
+          fi
+
+          # Attach ad-hoc signed IPAs to GitHub Release if release publishing is active
+          if [ -n "$RELEASE_TAG" ]; then
+            RESOLVED_TAG="${RELEASE_TAG/__VERSION__/$APP_VERSION}"
+            for attempt in 1 2 3; do
+              if gh release view "$RESOLVED_TAG" >/dev/null 2>&1; then
+                gh release upload "$RESOLVED_TAG" "$OUT_DIR"/*.ipa --clobber && break
+              elif [ "$attempt" -eq 3 ]; then
+                gh release create "$RESOLVED_TAG" "$OUT_DIR"/*.ipa --title "$RESOLVED_TAG" --draft --generate-notes || echo "::warning::Could not upload ad-hoc IPA to release $RESOLVED_TAG"
+              else
+                sleep 5
+              fi
+            done
+          fi
+
+      - name: Upload ad-hoc signed iOS IPA
+        if: steps.ios-signing.outputs.ad_hoc_sign == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.prepare.outputs.app_name }}_${{ needs.prepare.outputs.app_version }}_ios_arm64_ipa
+          path: ${{ runner.temp }}/ios-adhoc/*.ipa
+          if-no-files-found: error
 
       - name: Build Tauri iOS simulator / archive fallback
         if: steps.ios-signing.outputs.is_non_ipa == 'true'
@@ -1754,7 +2027,11 @@ jobs:
           elif [ "$PM" = 'npm' ]; then
             npx --no-install tauri ios build $IOS_ARGS || npx -y @tauri-apps/cli ios build $IOS_ARGS
           else
-            cargo tauri ios build $IOS_ARGS
+            if cargo tauri --version >/dev/null 2>&1; then
+              cargo tauri ios build $IOS_ARGS
+            else
+              npx -y @tauri-apps/cli@latest ios build $IOS_ARGS
+            fi
           fi
 
           mkdir -p "$RUNNER_TEMP/ios-fallback"

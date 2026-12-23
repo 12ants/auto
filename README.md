@@ -99,16 +99,25 @@ Pass any comma-separated combination to the `platforms` input (default: `linux,m
 | `ndk_version` | `'r29'` | Android NDK version (falls back to runner-preinstalled NDK if unavailable). |
 | `xcode_version` | `''` | Specific Xcode version for iOS builds (uses runner default if empty). |
 | `pages_branch` | `'gh-pages'` | Fallback branch name used when Actions-based GitHub Pages is not enabled. |
+| `auto_sign` | `true` | Automatically self-sign / ad-hoc sign builds whenever platform signing secrets are omitted (set `false` to opt out). |
 
 ---
 
 ## Secrets & Code Signing
 
-All signing secrets are **optional**. If omitted, the workflow automatically falls back to unsigned/ad-hoc builds where supported.
+All signing secrets are **optional**. By default (`auto_sign: true`), the workflow **automatically signs every platform** using ephemeral self-signed / ad-hoc certificates when production signing secrets are not set:
+
+- **Android**: Generates a 2048-bit RSA PKCS12 release keystore via `keytool`, writes `keystore.properties`, and auto-wires `build.gradle.kts` so `.apk`/`.aab` artifacts are signed and directly installable.
+- **Windows**: Generates a self-signed SHA-256 `CodeSigningCert` in `Cert:\CurrentUser\My` and merges its thumbprint into `src-tauri/tauri.windows.conf.json` so `.exe`/`.msi` installers are signed via `signtool.exe`.
+- **macOS**: Ad-hoc signs with `APPLE_SIGNING_IDENTITY="-"` so Apple Silicon builds are not rejected as damaged.
+- **iOS**: Builds with `--no-sign` and ad-hoc signs `Payload/*.app` inside the `.ipa` using `codesign --force --deep --sign -`.
+- **Tauri Updater**: If `bundle.createUpdaterArtifacts` is enabled in `tauri.conf.json` without `TAURI_SIGNING_PRIVATE_KEY`, generates an ephemeral updater keypair automatically.
+
+Configure the secrets below when you are ready for persistent store/distribution signatures:
 
 ### Android Signing
 
-| Secret | Required for signing | Description |
+| Secret | Required for production signing | Description |
 | --- | --- | --- |
 | `ANDROID_KEYSTORE_BASE64` | Yes | Base64-encoded `.jks` / `.keystore` file (`base64 -w 0 upload-keystore.jks`). |
 | `ANDROID_KEYSTORE_PASSWORD` | Yes | Keystore password. |
@@ -119,7 +128,7 @@ All signing secrets are **optional**. If omitted, the workflow automatically fal
 
 ### iOS Signing
 
-Choose **either** App Store Connect API Key signing **or** manual certificate + provisioning profile signing. If neither is set, the workflow automatically adds `--no-sign` to produce an unsigned `.ipa`.
+Choose **either** App Store Connect API Key signing **or** manual certificate + provisioning profile signing. If neither is set, the workflow builds with `--no-sign` and ad-hoc signs `Payload/*.app` inside the `.ipa`.
 
 **Option A — App Store Connect API Key:**
 
@@ -149,6 +158,13 @@ Choose **either** App Store Connect API Key signing **or** manual certificate + 
 | `APPLE_ID` | Apple ID for notarization. |
 | `APPLE_PASSWORD` | App-specific password for notarization. |
 | `APPLE_TEAM_ID` | Apple Developer Team ID. |
+
+### Windows Signing
+
+| Secret | Description |
+| --- | --- |
+| `WINDOWS_CERTIFICATE` | Base64-encoded `.pfx` code signing certificate (automatically falls back to an ephemeral self-signed SHA-256 certificate when omitted). |
+| `WINDOWS_CERTIFICATE_PASSWORD` | Password for `WINDOWS_CERTIFICATE`. |
 
 ### Tauri Updater Signing
 
