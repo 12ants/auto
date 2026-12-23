@@ -175,6 +175,7 @@ Choose **either** App Store Connect API Key signing **or** manual certificate + 
 
 ## Built-in Automations & Fallbacks
 
+- **Automatic `tauri.conf.json` & scaffold generation**: If no `tauri.conf.json` (or `Tauri.toml`) exists in the repository, `prepare` automatically inspects `package.json`, `Cargo.toml`, framework config files (Vite, Next.js, Nuxt, SvelteKit, Astro, CRA, Trunk, or static HTML), and GitHub repository metadata to generate a repo-tailored `src-tauri/tauri.conf.json` (with an Android/iOS-safe reverse-domain identifier, version, description, build commands, and bundle settings) and initializes `src-tauri/` via `@tauri-apps/cli` if needed, sharing it with all build jobs.
 - **Project & tooling auto-detection**: Finds `tauri.conf.json` / `Tauri.toml` in monorepos, detects `pnpm`/`yarn`/`bun`/`npm`/`none` from lockfiles, reads `.nvmrc`/`.node-version` and `rust-toolchain.toml`, and configures `swatinem/rust-cache` for both standard `src-tauri/` layouts and Cargo workspaces.
 - **Dependency install resilience**: Attempts frozen lockfile installs (`--frozen-lockfile` / `npm ci`) and falls back to a standard install with a warning if the lockfile is out of date.
 - **Linux resilience**: Installs `libayatana-appindicator3-dev` with fallback to `libappindicator3-dev`, and sets `APPIMAGE_EXTRACT_AND_RUN=1` so AppImage bundling works without FUSE.
@@ -225,3 +226,10 @@ jobs:
       publish_pages: true
     secrets: inherit
 ```
+
+---
+
+## Starter `tauri.conf.json` Template
+
+A starter Tauri v2 configuration template pre-configured for Desktop, Android, and iOS is available at [`templates/tauri.conf.json`](templates/tauri.conf.json). Copy it to `src-tauri/tauri.conf.json` in your app and update `productName`, `version`, `identifier`, and `build` commands to match your project.
+

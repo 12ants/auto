@@ -226,8 +226,9 @@ jobs:
       pages: read
     outputs:
       project_path: ${{ steps.plan.outputs.project_path }}
-      app_name: ${{ steps.plan.outputs.app_name }}
-      app_version: ${{ steps.plan.outputs.app_version }}
+      app_name: ${{ steps.ensure-tauri.outputs.app_name }}
+      app_version: ${{ steps.ensure-tauri.outputs.app_version }}
+      generated_tauri: ${{ steps.ensure-tauri.outputs.generated }}
       desktop_matrix: ${{ steps.plan.outputs.desktop_matrix }}
       build_desktop: ${{ steps.plan.outputs.build_desktop }}
       build_android: ${{ steps.plan.outputs.build_android }}
@@ -251,8 +252,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
-          GITHUB_SHA_SHORT: ${{ github.sha }}
-          REPO_NAME: ${{ github.event.repository.name }}
           INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
           INPUT_RELEASE_DRAFT: ${{ inputs.release_draft }}
           INPUT_PUBLISH_PAGES: ${{ inputs.publish_pages }}
@@ -283,34 +282,7 @@ jobs:
           PROJECT_PATH="${PROJECT_PATH%/}"
           [ -z "$PROJECT_PATH" ] && PROJECT_PATH="."
 
-          # 2. Detect app name and version for GitHub Pages metadata
-          APP_NAME=""
-          APP_VERSION=""
-          for cfg in "$PROJECT_PATH/src-tauri/tauri.conf.json" "$PROJECT_PATH/tauri.conf.json"; do
-            if [ -f "$cfg" ]; then
-              APP_NAME="$(jq -r '.productName // .package.productName // empty' "$cfg" 2>/dev/null || true)"
-              APP_VERSION="$(jq -r '.version // .package.version // empty' "$cfg" 2>/dev/null || true)"
-              break
-            fi
-          done
-          if [ -z "$APP_VERSION" ] && [ -f "$PROJECT_PATH/package.json" ]; then
-            APP_VERSION="$(jq -r '.version // empty' "$PROJECT_PATH/package.json" 2>/dev/null || true)"
-          fi
-          if [ -z "$APP_VERSION" ] && [ -f "$PROJECT_PATH/src-tauri/Cargo.toml" ]; then
-            APP_VERSION="$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$PROJECT_PATH/src-tauri/Cargo.toml" | head -n 1 || true)"
-          fi
-          if [ -z "$APP_NAME" ]; then
-            APP_NAME="${REPO_NAME:-Tauri App}"
-          fi
-          if [ -z "$APP_VERSION" ]; then
-            if [ "$REF_TYPE" = "tag" ] && [ -n "$REF_NAME" ]; then
-              APP_VERSION="${REF_NAME#v}"
-            else
-              APP_VERSION="0.0.0-${GITHUB_SHA_SHORT:0:7}"
-            fi
-          fi
-
-          # 3. Resolve platform targets
+          # 2. Resolve platform targets
           RAW="${PLATFORMS_INPUT:-linux,macos,windows,android,ios}"
           CLEAN="$(printf '%s' "$RAW" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
 
@@ -388,7 +360,7 @@ jobs:
             exit 1
           fi
 
-          # 4. Resolve Release and GitHub Pages automation
+          # 3. Resolve Release and GitHub Pages automation
           if [ "$EVENT_NAME" = 'workflow_dispatch' ] || [ "$EVENT_NAME" = 'workflow_call' ]; then
             SHOULD_RELEASE="${INPUT_PUBLISH_RELEASE:-false}"
             RELEASE_DRAFT="${INPUT_RELEASE_DRAFT:-true}"
@@ -425,8 +397,6 @@ jobs:
 
           {
             echo "project_path=$PROJECT_PATH"
-            echo "app_name=$APP_NAME"
-            echo "app_version=$APP_VERSION"
             echo "desktop_matrix=$MATRIX_JSON"
             echo "build_desktop=$BUILD_DESKTOP"
             echo "build_android=$BUILD_ANDROID"
@@ -436,6 +406,448 @@ jobs:
             echo "release_draft=$RELEASE_DRAFT"
             echo "publish_pages=$SHOULD_PAGES"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Generate tauri.conf.json and scaffold (if none exists)
+        id: ensure-tauri
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ steps.plan.outputs.project_path }}
+          PM_INPUT: ${{ inputs.package_manager || 'auto' }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          REPO_FULL: ${{ github.repository }}
+          REPO_DESCRIPTION: ${{ github.event.repository.description }}
+          REPO_HOMEPAGE: ${{ github.event.repository.homepage }}
+          SERVER_URL: ${{ github.server_url }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA_SHORT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          EXISTING_CONF=""
+          for candidate in \
+            "$PROJECT_PATH/src-tauri/tauri.conf.json" \
+            "$PROJECT_PATH/src-tauri/tauri.conf.json5" \
+            "$PROJECT_PATH/src-tauri/Tauri.toml" \
+            "$PROJECT_PATH/tauri.conf.json" \
+            "$PROJECT_PATH/tauri.conf.json5" \
+            "$PROJECT_PATH/Tauri.toml"; do
+            if [ -f "$candidate" ]; then
+              EXISTING_CONF="$candidate"
+              break
+            fi
+          done
+
+          if [ -n "$EXISTING_CONF" ]; then
+            echo "Found existing Tauri config at '$EXISTING_CONF'."
+            APP_NAME=""
+            APP_VERSION=""
+            if [[ "$EXISTING_CONF" == *.json ]]; then
+              APP_NAME="$(jq -r '.productName // .package.productName // empty' "$EXISTING_CONF" 2>/dev/null || true)"
+              APP_VERSION="$(jq -r '.version // .package.version // empty' "$EXISTING_CONF" 2>/dev/null || true)"
+            fi
+            if [ -z "$APP_NAME" ] && [ -f "$PROJECT_PATH/package.json" ]; then
+              APP_NAME="$(jq -r '.productName // .displayName // .name // empty' "$PROJECT_PATH/package.json" 2>/dev/null || true)"
+            fi
+            if [ -z "$APP_VERSION" ] && [ -f "$PROJECT_PATH/package.json" ]; then
+              APP_VERSION="$(jq -r '.version // empty' "$PROJECT_PATH/package.json" 2>/dev/null || true)"
+            fi
+            if [ -z "$APP_VERSION" ] && [ -f "$PROJECT_PATH/src-tauri/Cargo.toml" ]; then
+              APP_VERSION="$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$PROJECT_PATH/src-tauri/Cargo.toml" | head -n 1 || true)"
+            fi
+            [ -z "$APP_NAME" ] && APP_NAME="${REPO_NAME:-Tauri App}"
+            if [ -z "$APP_VERSION" ]; then
+              if [ "$REF_TYPE" = "tag" ] && [ -n "$REF_NAME" ]; then
+                APP_VERSION="${REF_NAME#v}"
+              else
+                APP_VERSION="0.0.0-${GITHUB_SHA_SHORT:0:7}"
+              fi
+            fi
+            {
+              echo "generated=false"
+              echo "app_name=$APP_NAME"
+              echo "app_version=$APP_VERSION"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "::notice::No tauri.conf.json found in '$PROJECT_PATH'; auto-generating one from repository metadata."
+
+          # Analyze repo metadata, frontend framework, and build scripts via Node.js
+          META_FILE="$RUNNER_TEMP/tauri-meta.json"
+          node - "$PROJECT_PATH" "$META_FILE" <<'NODEEOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+
+          const projectPath = process.argv[2] || ".";
+          const metaOut = process.argv[3];
+
+          const readJson = (p) => {
+            try {
+              return JSON.parse(fs.readFileSync(p, "utf8"));
+            } catch {
+              return null;
+            }
+          };
+
+          const exists = (rel) => fs.existsSync(path.join(projectPath, rel));
+          const existsAny = (rels) => rels.some(exists);
+
+          const pkg = readJson(path.join(projectPath, "package.json")) || {};
+          const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+          const scripts = pkg.scripts || {};
+
+          // Read Cargo.toml metadata if present
+          let cargoName = "";
+          let cargoVersion = "";
+          for (const rel of ["src-tauri/Cargo.toml", "Cargo.toml"]) {
+            const p = path.join(projectPath, rel);
+            if (fs.existsSync(p)) {
+              const raw = fs.readFileSync(p, "utf8");
+              const nm = raw.match(/^\s*name\s*=\s*"([^"]+)"/m);
+              const vm = raw.match(/^\s*version\s*=\s*"([^"]+)"/m);
+              if (nm && !cargoName) cargoName = nm[1];
+              if (vm && !cargoVersion) cargoVersion = vm[1];
+            }
+          }
+
+          // Package manager detection
+          let pm = process.env.PM_INPUT || "auto";
+          if (pm === "auto") {
+            if (exists("pnpm-lock.yaml")) pm = "pnpm";
+            else if (exists("yarn.lock")) pm = "yarn";
+            else if (exists("bun.lock") || exists("bun.lockb")) pm = "bun";
+            else if (exists("package-lock.json") || exists("package.json")) pm = "npm";
+            else pm = "none";
+          }
+
+          const runPrefix =
+            pm === "pnpm" ? "pnpm" :
+            pm === "yarn" ? "yarn" :
+            pm === "bun" ? "bun run" :
+            pm === "npm" ? "npm run" : "";
+
+          // Product name
+          const rawName = (
+            pkg.productName ||
+            pkg.displayName ||
+            (typeof pkg.name === "string" ? pkg.name.replace(/^@[^/]+\//, "") : "") ||
+            cargoName ||
+            process.env.REPO_NAME ||
+            "TauriApp"
+          ).trim();
+          const productName = rawName.replace(/[\\/:*?"<>|]+/g, "").trim() || "TauriApp";
+
+          // Semver version
+          const semverRe = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+          const tagVer =
+            process.env.REF_TYPE === "tag" && process.env.REF_NAME
+              ? process.env.REF_NAME.replace(/^v/i, "")
+              : "";
+          let version = "0.1.0";
+          for (const candidate of [pkg.version, cargoVersion, tagVer]) {
+            if (typeof candidate === "string" && semverRe.test(candidate.trim())) {
+              version = candidate.trim();
+              break;
+            }
+          }
+
+          // Android / iOS / macOS safe reverse-domain identifier
+          const RESERVED = new Set([
+            "abstract", "as", "assert", "boolean", "break", "byte", "case", "catch",
+            "char", "class", "const", "continue", "default", "do", "double", "else",
+            "enum", "extends", "false", "final", "finally", "float", "for", "fun",
+            "goto", "if", "implements", "import", "in", "instanceof", "int", "interface",
+            "is", "long", "native", "new", "null", "object", "package", "private",
+            "protected", "public", "return", "short", "static", "strictfp", "super",
+            "switch", "synchronized", "this", "throw", "throws", "transient", "true",
+            "try", "val", "var", "void", "volatile", "when", "while"
+          ]);
+
+          const sanitizeSeg = (val, fallback) => {
+            let s = String(val || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+            if (!s) s = fallback;
+            if (/^[0-9]/.test(s)) s = "gh" + s;
+            if (RESERVED.has(s)) s = "app" + s;
+            return s;
+          };
+
+          const ownerSeg = sanitizeSeg(process.env.REPO_OWNER, "example");
+          const repoSeg = sanitizeSeg(process.env.REPO_NAME || productName, "app");
+          const identifier = process.env.REPO_OWNER
+            ? "io.github." + ownerSeg + "." + repoSeg
+            : "com.example." + repoSeg;
+
+          // Detect framework, dev server, build command, and dist directory
+          let frontendDist = "../dist";
+          let devUrl = "http://localhost:1420";
+          let beforeBuildCommand = "";
+          let beforeDevCommand = "";
+          let stageStaticRoot = false;
+
+          const hasBuildScript = typeof scripts.build === "string" && scripts.build.trim().length > 0;
+          const devScriptName =
+            typeof scripts.dev === "string" && scripts.dev.trim().length > 0 ? "dev" :
+            typeof scripts.start === "string" && scripts.start.trim().length > 0 ? "start" : "";
+
+          if (exists("Trunk.toml")) {
+            frontendDist = "../dist";
+            devUrl = "http://localhost:8080";
+            beforeBuildCommand = "trunk build";
+            beforeDevCommand = "trunk serve";
+          } else if (deps.next || existsAny(["next.config.js", "next.config.mjs", "next.config.ts"])) {
+            frontendDist = "../out";
+            devUrl = "http://localhost:3000";
+            if (hasBuildScript && runPrefix) beforeBuildCommand = runPrefix + " build";
+            if (devScriptName && runPrefix) beforeDevCommand = runPrefix + " " + devScriptName;
+          } else if (deps.nuxt || existsAny(["nuxt.config.js", "nuxt.config.ts"])) {
+            frontendDist = "../.output/public";
+            devUrl = "http://localhost:3000";
+            if (hasBuildScript && runPrefix) beforeBuildCommand = runPrefix + " build";
+            if (devScriptName && runPrefix) beforeDevCommand = runPrefix + " " + devScriptName;
+          } else if (deps["@sveltejs/kit"] || existsAny(["svelte.config.js", "svelte.config.ts"])) {
+            frontendDist = "../build";
+            devUrl = "http://localhost:5173";
+            if (hasBuildScript && runPrefix) beforeBuildCommand = runPrefix + " build";
+            if (devScriptName && runPrefix) beforeDevCommand = runPrefix + " " + devScriptName;
+          } else if (deps.astro || existsAny(["astro.config.mjs", "astro.config.ts", "astro.config.js"])) {
+            frontendDist = "../dist";
+            devUrl = "http://localhost:4321";
+            if (hasBuildScript && runPrefix) beforeBuildCommand = runPrefix + " build";
+            if (devScriptName && runPrefix) beforeDevCommand = runPrefix + " " + devScriptName;
+          } else if (deps["react-scripts"]) {
+            frontendDist = "../build";
+            devUrl = "http://localhost:3000";
+            if (hasBuildScript && runPrefix) beforeBuildCommand = runPrefix + " build";
+            if (devScriptName && runPrefix) beforeDevCommand = runPrefix + " " + devScriptName;
+          } else if (deps.vite || existsAny(["vite.config.ts", "vite.config.js", "vite.config.mts", "vite.config.mjs"])) {
+            frontendDist = "../dist";
+            devUrl = "http://localhost:5173";
+            if (hasBuildScript && runPrefix) beforeBuildCommand = runPrefix + " build";
+            if (devScriptName && runPrefix) beforeDevCommand = runPrefix + " " + devScriptName;
+          } else if (hasBuildScript && runPrefix) {
+            beforeBuildCommand = runPrefix + " build";
+            if (devScriptName) beforeDevCommand = runPrefix + " " + devScriptName;
+            if (exists("build") && !exists("dist")) frontendDist = "../build";
+            else if (exists("out") && !exists("dist")) frontendDist = "../out";
+            else frontendDist = "../dist";
+          } else {
+            // Static web app without a build script
+            devUrl = "";
+            if (exists("dist/index.html")) frontendDist = "../dist";
+            else if (exists("public/index.html")) frontendDist = "../public";
+            else if (exists("www/index.html")) frontendDist = "../www";
+            else if (exists("web/index.html")) frontendDist = "../web";
+            else if (exists("build/index.html")) frontendDist = "../build";
+            else if (exists("index.html")) {
+              frontendDist = "../dist";
+              stageStaticRoot = true;
+            } else {
+              frontendDist = "../dist";
+            }
+          }
+
+          const authorStr =
+            typeof pkg.author === "string"
+              ? pkg.author.trim()
+              : pkg.author && typeof pkg.author.name === "string"
+                ? pkg.author.name.trim()
+                : "";
+
+          const shortDescription = (
+            pkg.description ||
+            process.env.REPO_DESCRIPTION ||
+            productName + " cross-platform application"
+          ).trim();
+
+          const homepage = (
+            pkg.homepage ||
+            process.env.REPO_HOMEPAGE ||
+            (process.env.REPO_FULL ? (process.env.SERVER_URL || "https://github.com") + "/" + process.env.REPO_FULL : "")
+          ).trim();
+
+          const publisher = authorStr || process.env.REPO_OWNER || "";
+          const license = typeof pkg.license === "string" ? pkg.license.trim() : "";
+
+          const meta = {
+            productName,
+            version,
+            identifier,
+            frontendDist,
+            devUrl,
+            beforeBuildCommand,
+            beforeDevCommand,
+            stageStaticRoot,
+            shortDescription,
+            homepage,
+            publisher,
+            license
+          };
+
+          fs.writeFileSync(metaOut, JSON.stringify(meta, null, 2) + "\n", "utf8");
+          NODEEOF
+
+          PRODUCT_NAME="$(jq -r '.productName' "$META_FILE")"
+          APP_VERSION="$(jq -r '.version' "$META_FILE")"
+          FRONTEND_DIST="$(jq -r '.frontendDist' "$META_FILE")"
+          DEV_URL="$(jq -r '.devUrl' "$META_FILE")"
+          BEFORE_BUILD="$(jq -r '.beforeBuildCommand' "$META_FILE")"
+          BEFORE_DEV="$(jq -r '.beforeDevCommand' "$META_FILE")"
+          STAGE_STATIC="$(jq -r '.stageStaticRoot' "$META_FILE")"
+
+          SCAFFOLDED_FULL='false'
+          if [ ! -f "$PROJECT_PATH/src-tauri/Cargo.toml" ]; then
+            echo "No src-tauri/Cargo.toml found; initializing Tauri v2 scaffold via @tauri-apps/cli..."
+            INIT_ARGS=(
+              --ci
+              --directory "$PROJECT_PATH"
+              --app-name "$PRODUCT_NAME"
+              --window-title "$PRODUCT_NAME"
+              --frontend-dist "$FRONTEND_DIST"
+            )
+            [ -n "$DEV_URL" ] && INIT_ARGS+=(--dev-url "$DEV_URL")
+            [ -n "$BEFORE_DEV" ] && INIT_ARGS+=(--before-dev-command "$BEFORE_DEV")
+            [ -n "$BEFORE_BUILD" ] && INIT_ARGS+=(--before-build-command "$BEFORE_BUILD")
+            npx -y @tauri-apps/cli@latest init "${INIT_ARGS[@]}"
+            SCAFFOLDED_FULL='true'
+          fi
+
+          # If static HTML lives at project root without a build script, stage assets into dist/
+          if [ "$STAGE_STATIC" = "true" ]; then
+            mkdir -p "$PROJECT_PATH/dist"
+            tar \
+              --exclude='./.git' \
+              --exclude='./.github' \
+              --exclude='./src-tauri' \
+              --exclude='./node_modules' \
+              --exclude='./target' \
+              --exclude='./dist' \
+              -C "$PROJECT_PATH" -cf - . | tar -C "$PROJECT_PATH/dist" -xf -
+            echo "Staged root static web assets into '$PROJECT_PATH/dist'."
+          fi
+
+          # Write repo-tailored src-tauri/tauri.conf.json
+          mkdir -p "$PROJECT_PATH/src-tauri"
+          node - "$PROJECT_PATH" "$META_FILE" <<'NODEEOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+
+          const projectPath = process.argv[2] || ".";
+          const meta = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+          const tauriDir = path.join(projectPath, "src-tauri");
+
+          const build = {
+            frontendDist: meta.frontendDist
+          };
+          if (meta.beforeDevCommand) build.beforeDevCommand = meta.beforeDevCommand;
+          if (meta.devUrl) build.devUrl = meta.devUrl;
+          if (meta.beforeBuildCommand) build.beforeBuildCommand = meta.beforeBuildCommand;
+
+          const iconCandidates = [
+            "icons/32x32.png",
+            "icons/128x128.png",
+            "icons/128x128@2x.png",
+            "icons/icon.icns",
+            "icons/icon.ico"
+          ];
+          const icons = iconCandidates.filter((rel) => fs.existsSync(path.join(tauriDir, rel)));
+
+          const bundle = {
+            active: true,
+            targets: "all",
+            createUpdaterArtifacts: false,
+            shortDescription: meta.shortDescription,
+            linux: {
+              deb: { depends: [] },
+              appimage: { bundleMediaFramework: false }
+            },
+            macOS: {
+              minimumSystemVersion: "10.15",
+              hardenedRuntime: true
+            },
+            windows: {
+              webviewInstallMode: {
+                type: "downloadBootstrapper",
+                silent: true
+              },
+              nsis: {
+                installMode: "currentUser"
+              }
+            },
+            android: {
+              minSdkVersion: 24,
+              autoIncrementVersionCode: false
+            },
+            iOS: {
+              minimumSystemVersion: "15.0"
+            }
+          };
+
+          if (icons.length > 0) bundle.icon = icons;
+          if (meta.homepage) bundle.homepage = meta.homepage;
+          if (meta.publisher) bundle.publisher = meta.publisher;
+          if (meta.license) bundle.license = meta.license;
+
+          const conf = {
+            $schema: "https://schema.tauri.app/config/2",
+            productName: meta.productName,
+            version: meta.version,
+            identifier: meta.identifier,
+            build,
+            app: {
+              withGlobalTauri: false,
+              windows: [
+                {
+                  label: "main",
+                  title: meta.productName,
+                  width: 1024,
+                  height: 768,
+                  minWidth: 400,
+                  minHeight: 300,
+                  resizable: true,
+                  fullscreen: false
+                }
+              ],
+              security: {
+                csp: null
+              }
+            },
+            bundle
+          };
+
+          const outPath = path.join(tauriDir, "tauri.conf.json");
+          fs.writeFileSync(outPath, JSON.stringify(conf, null, 2) + "\n", "utf8");
+          console.log("Generated " + outPath + ":\n" + JSON.stringify(conf, null, 2));
+          NODEEOF
+
+          # Stage generated files for downstream build jobs
+          SCAFFOLD_STAGE="$RUNNER_TEMP/tauri-scaffold"
+          rm -rf "$SCAFFOLD_STAGE"
+          mkdir -p "$SCAFFOLD_STAGE/src-tauri"
+          if [ "$SCAFFOLDED_FULL" = "true" ]; then
+            cp -R "$PROJECT_PATH/src-tauri/." "$SCAFFOLD_STAGE/src-tauri/"
+          else
+            cp "$PROJECT_PATH/src-tauri/tauri.conf.json" "$SCAFFOLD_STAGE/src-tauri/tauri.conf.json"
+          fi
+          if [ "$STAGE_STATIC" = "true" ] && [ -d "$PROJECT_PATH/dist" ]; then
+            mkdir -p "$SCAFFOLD_STAGE/dist"
+            cp -R "$PROJECT_PATH/dist/." "$SCAFFOLD_STAGE/dist/"
+          fi
+
+          {
+            echo "generated=true"
+            echo "app_name=$PRODUCT_NAME"
+            echo "app_version=$APP_VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload auto-generated Tauri config / scaffold
+        if: steps.ensure-tauri.outputs.generated == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: auto-generated-tauri-scaffold
+          path: ${{ runner.temp }}/tauri-scaffold
+          retention-days: 1
 
   build-desktop:
     name: Build ${{ matrix.name }}
@@ -450,6 +862,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Apply auto-generated Tauri config / scaffold
+        if: needs.prepare.outputs.generated_tauri == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: auto-generated-tauri-scaffold
+          path: ${{ needs.prepare.outputs.project_path }}
 
       - name: Detect project tooling and versions
         id: detect
@@ -673,6 +1092,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Apply auto-generated Tauri config / scaffold
+        if: needs.prepare.outputs.generated_tauri == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: auto-generated-tauri-scaffold
+          path: ${{ needs.prepare.outputs.project_path }}
 
       - name: Detect project tooling and versions
         id: detect
@@ -1011,6 +1437,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Apply auto-generated Tauri config / scaffold
+        if: needs.prepare.outputs.generated_tauri == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: auto-generated-tauri-scaffold
+          path: ${{ needs.prepare.outputs.project_path }}
 
       - name: Detect project tooling and versions
         id: detect
@@ -1498,6 +1931,8 @@ jobs:
 
                   rel = file_path.relative_to(src_root)
                   artifact_folder = rel.parts[0] if len(rel.parts) > 1 else ""
+                  if artifact_folder == "auto-generated-tauri-scaffold":
+                      continue
                   dest_name = file_path.name
                   if dest_name in used_names:
                       prefix = artifact_folder.replace("/", "_")
