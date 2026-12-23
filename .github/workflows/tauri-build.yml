@@ -1,0 +1,1805 @@
+# Build Tauri v2 apps for Desktop (Linux, macOS, Windows), Android, and iOS,
+# with automated tool/project detection, resilient fallbacks, GitHub Releases,
+# and GitHub Pages binary hosting with an auto-generated download portal.
+#
+# Triggers:
+#   - Push of a `v*` tag -> builds enabled platforms, publishes a draft GitHub Release,
+#     and publishes to GitHub Pages automatically if Pages is enabled on the repository.
+#   - Pull requests -> builds enabled platforms and uploads workflow artifacts.
+#   - Manual `workflow_dispatch` -> full control over platforms, build args, Release, and Pages.
+#   - Reusable `workflow_call`:
+#       jobs:
+#         build:
+#           uses: 12ants/auto/.github/workflows/tauri-build.yml@main
+#           with:
+#             platforms: 'linux,macos,windows,android,ios'
+#             publish_pages: true
+#           secrets: inherit
+
+name: Build Tauri App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      project_path:
+        description: 'Path to Tauri project root (leave empty to auto-detect)'
+        required: false
+        default: ''
+        type: string
+      package_manager:
+        description: 'Frontend package manager'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - npm
+          - pnpm
+          - yarn
+          - bun
+          - none
+      platforms:
+        description: 'Comma-separated targets (linux, linux-arm64, macos, macos-arm64, macos-x64, macos-universal, windows, windows-arm64, android, ios)'
+        required: false
+        default: 'linux,macos,windows,android,ios'
+        type: string
+      desktop_args:
+        description: 'Extra arguments for desktop `tauri build` (e.g. --debug --verbose)'
+        required: false
+        default: ''
+        type: string
+      android_args:
+        description: 'Extra arguments for `tauri android build` (e.g. --apk --target aarch64 --split-per-abi)'
+        required: false
+        default: ''
+        type: string
+      ios_args:
+        description: 'Extra arguments for `tauri ios build` (e.g. --export-method app-store-connect, --no-sign, --target aarch64-sim)'
+        required: false
+        default: ''
+        type: string
+      tauri_script:
+        description: 'Optional custom Tauri CLI command (e.g. cargo tauri)'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: 'Create/upload assets to a GitHub Release'
+        required: false
+        default: false
+        type: boolean
+      release_draft:
+        description: 'Create the GitHub Release as a draft'
+        required: false
+        default: true
+        type: boolean
+      publish_pages:
+        description: 'Upload built binaries and download portal to GitHub Pages'
+        required: false
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      project_path:
+        description: 'Path to Tauri project root (leave empty to auto-detect)'
+        required: false
+        default: ''
+        type: string
+      package_manager:
+        description: 'Frontend package manager (auto, npm, pnpm, yarn, bun, none)'
+        required: false
+        default: 'auto'
+        type: string
+      platforms:
+        description: 'Comma-separated targets (linux, linux-arm64, macos, macos-arm64, macos-x64, macos-universal, windows, windows-arm64, android, ios)'
+        required: false
+        default: 'linux,macos,windows,android,ios'
+        type: string
+      desktop_args:
+        description: 'Extra arguments for desktop `tauri build` (e.g. --debug --verbose)'
+        required: false
+        default: ''
+        type: string
+      android_args:
+        description: 'Extra arguments for `tauri android build` (e.g. --apk --target aarch64 --split-per-abi)'
+        required: false
+        default: ''
+        type: string
+      ios_args:
+        description: 'Extra arguments for `tauri ios build` (e.g. --export-method app-store-connect, --no-sign, --target aarch64-sim)'
+        required: false
+        default: ''
+        type: string
+      tauri_script:
+        description: 'Optional custom Tauri CLI command (e.g. cargo tauri)'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: 'Create/upload assets to a GitHub Release'
+        required: false
+        default: false
+        type: boolean
+      release_draft:
+        description: 'Create the GitHub Release as a draft'
+        required: false
+        default: true
+        type: boolean
+      publish_pages:
+        description: 'Upload built binaries and download portal to GitHub Pages'
+        required: false
+        default: false
+        type: boolean
+      ndk_version:
+        description: 'Android NDK version (falls back to runner preinstalled NDK if unavailable)'
+        required: false
+        default: 'r29'
+        type: string
+      xcode_version:
+        description: 'Optional Xcode version for iOS builds (uses runner default if empty)'
+        required: false
+        default: ''
+        type: string
+      pages_branch:
+        description: 'Fallback branch for GitHub Pages when Actions-based Pages is not enabled'
+        required: false
+        default: 'gh-pages'
+        type: string
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        description: 'Base64-encoded Android release keystore (.jks / .keystore)'
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        description: 'Password for the Android keystore'
+        required: false
+      ANDROID_KEY_ALIAS:
+        description: 'Alias of the signing key inside the Android keystore'
+        required: false
+      ANDROID_KEY_PASSWORD:
+        description: 'Password for the signing key (defaults to ANDROID_KEYSTORE_PASSWORD if unset)'
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY:
+        description: 'Private key for signing Tauri updater bundles'
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        description: 'Password for TAURI_SIGNING_PRIVATE_KEY'
+        required: false
+      APPLE_CERTIFICATE:
+        description: 'Base64-encoded macOS Developer ID .p12 certificate'
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        description: 'Password for APPLE_CERTIFICATE'
+        required: false
+      APPLE_SIGNING_IDENTITY:
+        description: 'macOS code signing identity (falls back to "-" ad-hoc signing when unset)'
+        required: false
+      APPLE_ID:
+        description: 'Apple ID for macOS notarization'
+        required: false
+      APPLE_PASSWORD:
+        description: 'App-specific password for macOS notarization'
+        required: false
+      APPLE_TEAM_ID:
+        description: 'Apple Developer Team ID for macOS notarization'
+        required: false
+      APPLE_DEVELOPMENT_TEAM:
+        description: 'Apple Developer Team ID for iOS builds'
+        required: false
+      APPLE_API_KEY_ID:
+        description: 'App Store Connect API Key ID for iOS signing'
+        required: false
+      APPLE_API_ISSUER:
+        description: 'App Store Connect API Issuer UUID for iOS signing'
+        required: false
+      APPLE_API_KEY_P8:
+        description: 'App Store Connect API .p8 private key (raw PEM or base64-encoded)'
+        required: false
+      IOS_CERTIFICATE:
+        description: 'Base64-encoded iOS distribution/development .p12 certificate'
+        required: false
+      IOS_CERTIFICATE_PASSWORD:
+        description: 'Password for IOS_CERTIFICATE'
+        required: false
+      IOS_MOBILE_PROVISION:
+        description: 'Base64-encoded iOS .mobileprovision file'
+        required: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  prepare:
+    name: Prepare Build Plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      project_path: ${{ steps.plan.outputs.project_path }}
+      app_name: ${{ steps.plan.outputs.app_name }}
+      app_version: ${{ steps.plan.outputs.app_version }}
+      desktop_matrix: ${{ steps.plan.outputs.desktop_matrix }}
+      build_desktop: ${{ steps.plan.outputs.build_desktop }}
+      build_android: ${{ steps.plan.outputs.build_android }}
+      build_ios: ${{ steps.plan.outputs.build_ios }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      release_name: ${{ steps.plan.outputs.release_name }}
+      release_draft: ${{ steps.plan.outputs.release_draft }}
+      publish_pages: ${{ steps.plan.outputs.publish_pages }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Resolve project path, build matrix, and publish settings
+        id: plan
+        shell: bash
+        env:
+          PROJECT_PATH_INPUT: ${{ inputs.project_path }}
+          PLATFORMS_INPUT: ${{ inputs.platforms }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA_SHORT: ${{ github.sha }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_RELEASE_DRAFT: ${{ inputs.release_draft }}
+          INPUT_PUBLISH_PAGES: ${{ inputs.publish_pages }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # 1. Resolve project_path with auto-detection fallback
+          PROJECT_PATH="${PROJECT_PATH_INPUT}"
+          if [ -z "$PROJECT_PATH" ]; then
+            if [ -f "src-tauri/tauri.conf.json" ] || [ -f "src-tauri/tauri.conf.json5" ] || [ -f "src-tauri/Tauri.toml" ] || [ -f "tauri.conf.json" ]; then
+              PROJECT_PATH="."
+            else
+              FOUND_CONF="$(find . -maxdepth 4 \( -name 'tauri.conf.json' -o -name 'tauri.conf.json5' -o -name 'Tauri.toml' \) -not -path '*/node_modules/*' -not -path '*/target/*' -not -path '*/.git/*' | head -n 1 || true)"
+              if [ -n "$FOUND_CONF" ]; then
+                CONF_DIR="$(dirname "$FOUND_CONF")"
+                if [ "$(basename "$CONF_DIR")" = "src-tauri" ]; then
+                  PROJECT_PATH="$(dirname "$CONF_DIR")"
+                else
+                  PROJECT_PATH="$CONF_DIR"
+                fi
+                echo "::notice::Auto-detected Tauri project at '$PROJECT_PATH'"
+              else
+                PROJECT_PATH="."
+              fi
+            fi
+          fi
+          PROJECT_PATH="${PROJECT_PATH%/}"
+          [ -z "$PROJECT_PATH" ] && PROJECT_PATH="."
+
+          # 2. Detect app name and version for GitHub Pages metadata
+          APP_NAME=""
+          APP_VERSION=""
+          for cfg in "$PROJECT_PATH/src-tauri/tauri.conf.json" "$PROJECT_PATH/tauri.conf.json"; do
+            if [ -f "$cfg" ]; then
+              APP_NAME="$(jq -r '.productName // .package.productName // empty' "$cfg" 2>/dev/null || true)"
+              APP_VERSION="$(jq -r '.version // .package.version // empty' "$cfg" 2>/dev/null || true)"
+              break
+            fi
+          done
+          if [ -z "$APP_VERSION" ] && [ -f "$PROJECT_PATH/package.json" ]; then
+            APP_VERSION="$(jq -r '.version // empty' "$PROJECT_PATH/package.json" 2>/dev/null || true)"
+          fi
+          if [ -z "$APP_VERSION" ] && [ -f "$PROJECT_PATH/src-tauri/Cargo.toml" ]; then
+            APP_VERSION="$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$PROJECT_PATH/src-tauri/Cargo.toml" | head -n 1 || true)"
+          fi
+          if [ -z "$APP_NAME" ]; then
+            APP_NAME="${REPO_NAME:-Tauri App}"
+          fi
+          if [ -z "$APP_VERSION" ]; then
+            if [ "$REF_TYPE" = "tag" ] && [ -n "$REF_NAME" ]; then
+              APP_VERSION="${REF_NAME#v}"
+            else
+              APP_VERSION="0.0.0-${GITHUB_SHA_SHORT:0:7}"
+            fi
+          fi
+
+          # 3. Resolve platform targets
+          RAW="${PLATFORMS_INPUT:-linux,macos,windows,android,ios}"
+          CLEAN="$(printf '%s' "$RAW" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+
+          DESKTOP_ENTRIES='[]'
+          BUILD_ANDROID='false'
+          BUILD_IOS='false'
+
+          add_entry() {
+            local name="$1"
+            local platform="$2"
+            local target_args="$3"
+            local rust_targets="$4"
+            DESKTOP_ENTRIES="$(jq -c \
+              --arg name "$name" \
+              --arg platform "$platform" \
+              --arg target_args "$target_args" \
+              --arg rust_targets "$rust_targets" \
+              '. + [{name: $name, platform: $platform, target_args: $target_args, rust_targets: $rust_targets}]' \
+              <<< "$DESKTOP_ENTRIES")"
+          }
+
+          IFS=',' read -ra TARGETS <<< "$CLEAN"
+          for item in "${TARGETS[@]}"; do
+            [ -z "$item" ] && continue
+            case "$item" in
+              linux)
+                add_entry "Linux (x64)" "ubuntu-22.04" "" ""
+                ;;
+              linux-arm64)
+                add_entry "Linux (arm64)" "ubuntu-22.04-arm" "" ""
+                ;;
+              macos)
+                add_entry "macOS (Apple Silicon)" "macos-latest" "--target aarch64-apple-darwin" "aarch64-apple-darwin"
+                add_entry "macOS (Intel)" "macos-latest" "--target x86_64-apple-darwin" "x86_64-apple-darwin"
+                ;;
+              macos-arm64)
+                add_entry "macOS (Apple Silicon)" "macos-latest" "--target aarch64-apple-darwin" "aarch64-apple-darwin"
+                ;;
+              macos-x64)
+                add_entry "macOS (Intel)" "macos-latest" "--target x86_64-apple-darwin" "x86_64-apple-darwin"
+                ;;
+              macos-universal)
+                add_entry "macOS (Universal)" "macos-latest" "--target universal-apple-darwin" "aarch64-apple-darwin,x86_64-apple-darwin"
+                ;;
+              windows)
+                add_entry "Windows (x64)" "windows-latest" "" ""
+                ;;
+              windows-arm64)
+                add_entry "Windows (arm64)" "windows-11-arm" "" ""
+                ;;
+              android)
+                BUILD_ANDROID='true'
+                ;;
+              ios)
+                BUILD_IOS='true'
+                ;;
+              *)
+                echo "::error::Unsupported platform '$item'. Supported: linux, linux-arm64, macos, macos-arm64, macos-x64, macos-universal, windows, windows-arm64, android, ios"
+                exit 1
+                ;;
+            esac
+          done
+
+          DESKTOP_ENTRIES="$(jq -c 'unique_by(.name)' <<< "$DESKTOP_ENTRIES")"
+          DESKTOP_COUNT="$(jq 'length' <<< "$DESKTOP_ENTRIES")"
+
+          if [ "$DESKTOP_COUNT" -gt 0 ]; then
+            BUILD_DESKTOP='true'
+          else
+            BUILD_DESKTOP='false'
+          fi
+
+          if [ "$BUILD_DESKTOP" = 'false' ] && [ "$BUILD_ANDROID" = 'false' ] && [ "$BUILD_IOS" = 'false' ]; then
+            echo "::error::No build platforms selected."
+            exit 1
+          fi
+
+          # 4. Resolve Release and GitHub Pages automation
+          if [ "$EVENT_NAME" = 'workflow_dispatch' ] || [ "$EVENT_NAME" = 'workflow_call' ]; then
+            SHOULD_RELEASE="${INPUT_PUBLISH_RELEASE:-false}"
+            RELEASE_DRAFT="${INPUT_RELEASE_DRAFT:-true}"
+            SHOULD_PAGES="${INPUT_PUBLISH_PAGES:-false}"
+          elif [ "$EVENT_NAME" = 'push' ] && [ "$REF_TYPE" = 'tag' ]; then
+            SHOULD_RELEASE='true'
+            RELEASE_DRAFT='true'
+            if gh api "repos/${GITHUB_REPOSITORY}/pages" >/dev/null 2>&1; then
+              SHOULD_PAGES='true'
+            else
+              SHOULD_PAGES='false'
+              echo "::notice::GitHub Pages is not enabled for ${GITHUB_REPOSITORY}; skipping automatic Pages deploy. Enable Pages in Settings > Pages or run with publish_pages: true."
+            fi
+          else
+            SHOULD_RELEASE='false'
+            RELEASE_DRAFT='true'
+            SHOULD_PAGES='false'
+          fi
+
+          if [ "$SHOULD_RELEASE" = 'true' ]; then
+            if [ "$REF_TYPE" = 'tag' ] && [ -n "$REF_NAME" ]; then
+              RELEASE_TAG="$REF_NAME"
+              RELEASE_NAME="$REF_NAME"
+            else
+              RELEASE_TAG='v__VERSION__'
+              RELEASE_NAME='v__VERSION__'
+            fi
+          else
+            RELEASE_TAG=''
+            RELEASE_NAME=''
+          fi
+
+          MATRIX_JSON="$(jq -c --argjson include "$DESKTOP_ENTRIES" '{include: $include}' <<< '{}')"
+
+          {
+            echo "project_path=$PROJECT_PATH"
+            echo "app_name=$APP_NAME"
+            echo "app_version=$APP_VERSION"
+            echo "desktop_matrix=$MATRIX_JSON"
+            echo "build_desktop=$BUILD_DESKTOP"
+            echo "build_android=$BUILD_ANDROID"
+            echo "build_ios=$BUILD_IOS"
+            echo "release_tag=$RELEASE_TAG"
+            echo "release_name=$RELEASE_NAME"
+            echo "release_draft=$RELEASE_DRAFT"
+            echo "publish_pages=$SHOULD_PAGES"
+          } >> "$GITHUB_OUTPUT"
+
+  build-desktop:
+    name: Build ${{ matrix.name }}
+    needs: prepare
+    if: needs.prepare.outputs.build_desktop == 'true'
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.desktop_matrix) }}
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Detect project tooling and versions
+        id: detect
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ needs.prepare.outputs.project_path }}
+          PM_INPUT: ${{ inputs.package_manager || 'auto' }}
+        run: |
+          set -euo pipefail
+
+          PM="$PM_INPUT"
+          if [ "$PM" = 'auto' ]; then
+            if [ -f "$PROJECT_PATH/pnpm-lock.yaml" ]; then
+              PM='pnpm'
+            elif [ -f "$PROJECT_PATH/yarn.lock" ]; then
+              PM='yarn'
+            elif [ -f "$PROJECT_PATH/bun.lock" ] || [ -f "$PROJECT_PATH/bun.lockb" ]; then
+              PM='bun'
+            elif [ -f "$PROJECT_PATH/package-lock.json" ] || [ -f "$PROJECT_PATH/package.json" ]; then
+              PM='npm'
+            else
+              PM='none'
+            fi
+          fi
+
+          NODE_VERSION='lts/*'
+          for nf in "$PROJECT_PATH/.nvmrc" "$PROJECT_PATH/.node-version" ".nvmrc" ".node-version"; do
+            if [ -f "$nf" ]; then
+              CANDIDATE="$(tr -d '[:space:]' < "$nf")"
+              if [ -n "$CANDIDATE" ]; then
+                NODE_VERSION="$CANDIDATE"
+                break
+              fi
+            fi
+          done
+
+          NODE_CACHE=''
+          CACHE_DEP_PATH=''
+          PNPM_VERSION=''
+          if [ "$PM" = 'npm' ] && [ -f "$PROJECT_PATH/package-lock.json" ]; then
+            NODE_CACHE='npm'
+            CACHE_DEP_PATH="$PROJECT_PATH/package-lock.json"
+          elif [ "$PM" = 'yarn' ] && [ -f "$PROJECT_PATH/yarn.lock" ]; then
+            NODE_CACHE='yarn'
+            CACHE_DEP_PATH="$PROJECT_PATH/yarn.lock"
+          elif [ "$PM" = 'pnpm' ]; then
+            if [ -f "$PROJECT_PATH/pnpm-lock.yaml" ]; then
+              NODE_CACHE='pnpm'
+              CACHE_DEP_PATH="$PROJECT_PATH/pnpm-lock.yaml"
+            fi
+            if [ ! -f "$PROJECT_PATH/package.json" ] || ! grep -q '"packageManager"[[:space:]]*:[[:space:]]*"pnpm@' "$PROJECT_PATH/package.json"; then
+              PNPM_VERSION='latest'
+            fi
+          fi
+
+          if [ -f "$PROJECT_PATH/Cargo.toml" ] && grep -q '^\[workspace\]' "$PROJECT_PATH/Cargo.toml"; then
+            RUST_WORKSPACES="$PROJECT_PATH -> target"
+          elif [ -f "$PROJECT_PATH/src-tauri/Cargo.toml" ]; then
+            RUST_WORKSPACES="$PROJECT_PATH/src-tauri -> target"
+          else
+            RUST_WORKSPACES='. -> target'
+          fi
+
+          RUST_TOOLCHAIN='stable'
+          for tf in "$PROJECT_PATH/rust-toolchain.toml" "$PROJECT_PATH/src-tauri/rust-toolchain.toml" "rust-toolchain.toml"; do
+            if [ -f "$tf" ]; then
+              CHAN="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$tf" | head -n 1 || true)"
+              if [ -n "$CHAN" ]; then
+                RUST_TOOLCHAIN="$CHAN"
+                break
+              fi
+            fi
+          done
+
+          {
+            echo "package_manager=$PM"
+            echo "node_version=$NODE_VERSION"
+            echo "node_cache=$NODE_CACHE"
+            echo "cache_dependency_path=$CACHE_DEP_PATH"
+            echo "pnpm_version=$PNPM_VERSION"
+            echo "rust_workspaces=$RUST_WORKSPACES"
+            echo "rust_toolchain=$RUST_TOOLCHAIN"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux system dependencies (with fallback)
+        if: startsWith(matrix.platform, 'ubuntu-')
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            librsvg2-dev \
+            patchelf \
+            xdg-utils
+          sudo apt-get install -y libayatana-appindicator3-dev || sudo apt-get install -y libappindicator3-dev
+          echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
+
+      - name: Setup pnpm
+        if: steps.detect.outputs.package_manager == 'pnpm'
+        uses: pnpm/action-setup@v6
+        with:
+          version: ${{ steps.detect.outputs.pnpm_version }}
+          package_json_file: ${{ needs.prepare.outputs.project_path }}/package.json
+
+      - name: Setup Bun
+        if: steps.detect.outputs.package_manager == 'bun'
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node.js
+        if: steps.detect.outputs.package_manager != 'none' && steps.detect.outputs.package_manager != 'bun'
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ steps.detect.outputs.node_version }}
+          cache: ${{ steps.detect.outputs.node_cache }}
+          cache-dependency-path: ${{ steps.detect.outputs.cache_dependency_path }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.detect.outputs.rust_toolchain }}
+          targets: ${{ matrix.rust_targets }}
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ steps.detect.outputs.rust_workspaces }}
+          cache-on-failure: true
+
+      - name: Install frontend dependencies (with lockfile fallback)
+        if: steps.detect.outputs.package_manager != 'none'
+        shell: bash
+        working-directory: ${{ needs.prepare.outputs.project_path }}
+        env:
+          PM: ${{ steps.detect.outputs.package_manager }}
+        run: |
+          set -euo pipefail
+          case "$PM" in
+            pnpm)
+              if [ -f pnpm-lock.yaml ]; then
+                pnpm install --frozen-lockfile || { echo "::warning::Frozen pnpm install failed; falling back to pnpm install"; pnpm install; }
+              else
+                pnpm install
+              fi
+              ;;
+            yarn)
+              if [ -f yarn.lock ]; then
+                yarn install --frozen-lockfile || { echo "::warning::Frozen yarn install failed; falling back to yarn install"; yarn install; }
+              else
+                yarn install
+              fi
+              ;;
+            bun)
+              if [ -f bun.lock ] || [ -f bun.lockb ]; then
+                bun install --frozen-lockfile || { echo "::warning::Frozen bun install failed; falling back to bun install"; bun install; }
+              else
+                bun install
+              fi
+              ;;
+            npm)
+              if [ -f package-lock.json ]; then
+                npm ci || { echo "::warning::npm ci failed; falling back to npm install"; npm install; }
+              else
+                npm install
+              fi
+              ;;
+          esac
+
+      - name: Configure macOS signing (with ad-hoc fallback)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CERT" ] && [ -z "$IDENTITY" ]; then
+            echo "::notice::No macOS signing certificate configured; falling back to ad-hoc signing (APPLE_SIGNING_IDENTITY='-')."
+            echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+          elif [ -n "$IDENTITY" ]; then
+            echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Tauri desktop app
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          projectPath: ${{ needs.prepare.outputs.project_path }}
+          tauriScript: ${{ inputs.tauri_script }}
+          args: ${{ format('{0} {1}', matrix.target_args, inputs.desktop_args) }}
+          tagName: ${{ needs.prepare.outputs.release_tag }}
+          releaseName: ${{ needs.prepare.outputs.release_name }}
+          releaseBody: 'See the assets below to download and install this version.'
+          releaseDraft: ${{ needs.prepare.outputs.release_draft == 'true' }}
+          generateReleaseNotes: true
+          prerelease: false
+          uploadWorkflowArtifacts: true
+          workflowArtifactNamePattern: '[name]_[version]_[platform]_[arch]_[bundle]'
+          retryAttempts: 2
+
+  build-android:
+    name: Build Android (APK & AAB)
+    needs: prepare
+    if: needs.prepare.outputs.build_android == 'true'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Detect project tooling and versions
+        id: detect
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ needs.prepare.outputs.project_path }}
+          PM_INPUT: ${{ inputs.package_manager || 'auto' }}
+        run: |
+          set -euo pipefail
+
+          PM="$PM_INPUT"
+          if [ "$PM" = 'auto' ]; then
+            if [ -f "$PROJECT_PATH/pnpm-lock.yaml" ]; then
+              PM='pnpm'
+            elif [ -f "$PROJECT_PATH/yarn.lock" ]; then
+              PM='yarn'
+            elif [ -f "$PROJECT_PATH/bun.lock" ] || [ -f "$PROJECT_PATH/bun.lockb" ]; then
+              PM='bun'
+            elif [ -f "$PROJECT_PATH/package-lock.json" ] || [ -f "$PROJECT_PATH/package.json" ]; then
+              PM='npm'
+            else
+              PM='none'
+            fi
+          fi
+
+          NODE_VERSION='lts/*'
+          for nf in "$PROJECT_PATH/.nvmrc" "$PROJECT_PATH/.node-version" ".nvmrc" ".node-version"; do
+            if [ -f "$nf" ]; then
+              CANDIDATE="$(tr -d '[:space:]' < "$nf")"
+              if [ -n "$CANDIDATE" ]; then
+                NODE_VERSION="$CANDIDATE"
+                break
+              fi
+            fi
+          done
+
+          NODE_CACHE=''
+          CACHE_DEP_PATH=''
+          PNPM_VERSION=''
+          if [ "$PM" = 'npm' ] && [ -f "$PROJECT_PATH/package-lock.json" ]; then
+            NODE_CACHE='npm'
+            CACHE_DEP_PATH="$PROJECT_PATH/package-lock.json"
+          elif [ "$PM" = 'yarn' ] && [ -f "$PROJECT_PATH/yarn.lock" ]; then
+            NODE_CACHE='yarn'
+            CACHE_DEP_PATH="$PROJECT_PATH/yarn.lock"
+          elif [ "$PM" = 'pnpm' ]; then
+            if [ -f "$PROJECT_PATH/pnpm-lock.yaml" ]; then
+              NODE_CACHE='pnpm'
+              CACHE_DEP_PATH="$PROJECT_PATH/pnpm-lock.yaml"
+            fi
+            if [ ! -f "$PROJECT_PATH/package.json" ] || ! grep -q '"packageManager"[[:space:]]*:[[:space:]]*"pnpm@' "$PROJECT_PATH/package.json"; then
+              PNPM_VERSION='latest'
+            fi
+          fi
+
+          if [ -f "$PROJECT_PATH/Cargo.toml" ] && grep -q '^\[workspace\]' "$PROJECT_PATH/Cargo.toml"; then
+            RUST_WORKSPACES="$PROJECT_PATH -> target"
+          elif [ -f "$PROJECT_PATH/src-tauri/Cargo.toml" ]; then
+            RUST_WORKSPACES="$PROJECT_PATH/src-tauri -> target"
+          else
+            RUST_WORKSPACES='. -> target'
+          fi
+
+          RUST_TOOLCHAIN='stable'
+          for tf in "$PROJECT_PATH/rust-toolchain.toml" "$PROJECT_PATH/src-tauri/rust-toolchain.toml" "rust-toolchain.toml"; do
+            if [ -f "$tf" ]; then
+              CHAN="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$tf" | head -n 1 || true)"
+              if [ -n "$CHAN" ]; then
+                RUST_TOOLCHAIN="$CHAN"
+                break
+              fi
+            fi
+          done
+
+          {
+            echo "package_manager=$PM"
+            echo "node_version=$NODE_VERSION"
+            echo "node_cache=$NODE_CACHE"
+            echo "cache_dependency_path=$CACHE_DEP_PATH"
+            echo "pnpm_version=$PNPM_VERSION"
+            echo "rust_workspaces=$RUST_WORKSPACES"
+            echo "rust_toolchain=$RUST_TOOLCHAIN"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        if: steps.detect.outputs.package_manager == 'pnpm'
+        uses: pnpm/action-setup@v6
+        with:
+          version: ${{ steps.detect.outputs.pnpm_version }}
+          package_json_file: ${{ needs.prepare.outputs.project_path }}/package.json
+
+      - name: Setup Bun
+        if: steps.detect.outputs.package_manager == 'bun'
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node.js
+        if: steps.detect.outputs.package_manager != 'none' && steps.detect.outputs.package_manager != 'bun'
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ steps.detect.outputs.node_version }}
+          cache: ${{ steps.detect.outputs.node_cache }}
+          cache-dependency-path: ${{ steps.detect.outputs.cache_dependency_path }}
+
+      - name: Install Rust toolchain with Android targets
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.detect.outputs.rust_toolchain }}
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ steps.detect.outputs.rust_workspaces }}
+          cache-on-failure: true
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle caching
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Setup Android NDK
+        id: setup-ndk
+        continue-on-error: true
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ inputs.ndk_version || 'r29' }}
+          link-to-sdk: true
+
+      - name: Resolve NDK_HOME (with preinstalled NDK fallback)
+        shell: bash
+        env:
+          SETUP_NDK_PATH: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          NDK_PATH="$SETUP_NDK_PATH"
+          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
+            if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
+              NDK_PATH="${ANDROID_NDK_LATEST_HOME}"
+            elif [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "${ANDROID_NDK_HOME}" ]; then
+              NDK_PATH="${ANDROID_NDK_HOME}"
+            elif [ -n "${ANDROID_HOME:-}" ] && [ -d "${ANDROID_HOME}/ndk" ]; then
+              NDK_PATH="$(find "${ANDROID_HOME}/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1 || true)"
+            fi
+            echo "::warning::Falling back to preinstalled Android NDK at '$NDK_PATH'"
+          fi
+          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
+            echo "::error::Could not locate an Android NDK installation."
+            exit 1
+          fi
+          echo "NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+
+      - name: Install frontend dependencies (with lockfile fallback)
+        if: steps.detect.outputs.package_manager != 'none'
+        shell: bash
+        working-directory: ${{ needs.prepare.outputs.project_path }}
+        env:
+          PM: ${{ steps.detect.outputs.package_manager }}
+        run: |
+          set -euo pipefail
+          case "$PM" in
+            pnpm)
+              if [ -f pnpm-lock.yaml ]; then
+                pnpm install --frozen-lockfile || { echo "::warning::Frozen pnpm install failed; falling back to pnpm install"; pnpm install; }
+              else
+                pnpm install
+              fi
+              ;;
+            yarn)
+              if [ -f yarn.lock ]; then
+                yarn install --frozen-lockfile || { echo "::warning::Frozen yarn install failed; falling back to yarn install"; yarn install; }
+              else
+                yarn install
+              fi
+              ;;
+            bun)
+              if [ -f bun.lock ] || [ -f bun.lockb ]; then
+                bun install --frozen-lockfile || { echo "::warning::Frozen bun install failed; falling back to bun install"; bun install; }
+              else
+                bun install
+              fi
+              ;;
+            npm)
+              if [ -f package-lock.json ]; then
+                npm ci || { echo "::warning::npm ci failed; falling back to npm install"; npm install; }
+              else
+                npm install
+              fi
+              ;;
+          esac
+
+      - name: Initialize Android project (if not present)
+        shell: bash
+        working-directory: ${{ needs.prepare.outputs.project_path }}
+        env:
+          PM: ${{ steps.detect.outputs.package_manager }}
+          TAURI_SCRIPT: ${{ inputs.tauri_script }}
+        run: |
+          set -euo pipefail
+
+          if [ -d "src-tauri/gen/android" ]; then
+            echo "Android project already initialized at src-tauri/gen/android"
+            exit 0
+          fi
+
+          if [ -n "$TAURI_SCRIPT" ]; then
+            # shellcheck disable=SC2086
+            $TAURI_SCRIPT android init --ci --skip-targets-install
+          elif [ "$PM" = 'pnpm' ]; then
+            pnpm exec tauri android init --ci --skip-targets-install || pnpm dlx @tauri-apps/cli android init --ci --skip-targets-install
+          elif [ "$PM" = 'yarn' ]; then
+            yarn tauri android init --ci --skip-targets-install || npx -y @tauri-apps/cli android init --ci --skip-targets-install
+          elif [ "$PM" = 'bun' ]; then
+            bunx tauri android init --ci --skip-targets-install || bunx @tauri-apps/cli android init --ci --skip-targets-install
+          elif [ "$PM" = 'npm' ]; then
+            npx --no-install tauri android init --ci --skip-targets-install || npx -y @tauri-apps/cli android init --ci --skip-targets-install
+          else
+            if ! cargo tauri --version >/dev/null 2>&1; then
+              cargo install tauri-cli --locked
+            fi
+            cargo tauri android init --ci --skip-targets-install
+          fi
+
+      - name: Configure Android signing (with auto-Gradle wiring)
+        shell: bash
+        working-directory: ${{ needs.prepare.outputs.project_path }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::notice::ANDROID_KEYSTORE_BASE64 not set; building unsigned Android release artifacts."
+            exit 0
+          fi
+
+          if [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 is set, but ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS are also required."
+            exit 1
+          fi
+
+          KEYSTORE_PATH="$RUNNER_TEMP/upload-keystore.jks"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH"
+
+          EFFECTIVE_KEY_PASSWORD="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+
+          cat > src-tauri/gen/android/keystore.properties <<EOF
+          keyAlias=${KEY_ALIAS}
+          password=${KEYSTORE_PASSWORD}
+          storePassword=${KEYSTORE_PASSWORD}
+          keyPassword=${EFFECTIVE_KEY_PASSWORD}
+          storeFile=${KEYSTORE_PATH}
+          EOF
+
+          # Automatically wire keystore.properties into build.gradle.kts if not already configured
+          GRADLE_FILE="src-tauri/gen/android/app/build.gradle.kts"
+          if [ -f "$GRADLE_FILE" ] && ! grep -q 'keystore.properties' "$GRADLE_FILE"; then
+            python3 - "$GRADLE_FILE" <<'PYEOF'
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          content = path.read_text(encoding="utf-8")
+
+          if "import java.io.FileInputStream" not in content:
+              content = "import java.io.FileInputStream\n" + content
+          if "import java.util.Properties" not in content:
+              content = "import java.util.Properties\n" + content
+
+          signing_block = """    signingConfigs {
+                  create("release") {
+                      val keystorePropertiesFile = rootProject.file("keystore.properties")
+                      val keystoreProperties = Properties()
+                      if (keystorePropertiesFile.exists()) {
+                          keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+                      }
+                      keyAlias = keystoreProperties.getProperty("keyAlias")
+                      keyPassword = keystoreProperties.getProperty("keyPassword") ?: keystoreProperties.getProperty("password")
+                      storeFile = file(keystoreProperties.getProperty("storeFile"))
+                      storePassword = keystoreProperties.getProperty("storePassword") ?: keystoreProperties.getProperty("password")
+                  }
+              }
+              buildTypes {"""
+
+          if "    buildTypes {" in content and "signingConfigs {" not in content:
+              content = content.replace("    buildTypes {", signing_block, 1)
+
+          release_marker = 'getByName("release") {'
+          if release_marker in content and "signingConfig =" not in content:
+              content = content.replace(
+                  release_marker,
+                  release_marker + '\n            signingConfig = signingConfigs.getByName("release")',
+                  1,
+              )
+
+          path.write_text(content, encoding="utf-8")
+          print("Wired keystore.properties into", path)
+          PYEOF
+          fi
+
+      - name: Build Tauri Android app
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: ${{ needs.prepare.outputs.project_path }}
+          tauriScript: ${{ inputs.tauri_script }}
+          mobile: android
+          args: ${{ inputs.android_args }}
+          tagName: ${{ needs.prepare.outputs.release_tag }}
+          releaseName: ${{ needs.prepare.outputs.release_name }}
+          releaseBody: 'See the assets below to download and install this version.'
+          releaseDraft: ${{ needs.prepare.outputs.release_draft == 'true' }}
+          generateReleaseNotes: true
+          prerelease: false
+          uploadWorkflowArtifacts: true
+          workflowArtifactNamePattern: '[name]_[version]_[platform]_[arch]_[bundle]'
+          retryAttempts: 2
+
+  build-ios:
+    name: Build iOS (IPA)
+    needs: prepare
+    if: needs.prepare.outputs.build_ios == 'true'
+    permissions:
+      contents: write
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Detect project tooling and versions
+        id: detect
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ needs.prepare.outputs.project_path }}
+          PM_INPUT: ${{ inputs.package_manager || 'auto' }}
+        run: |
+          set -euo pipefail
+
+          PM="$PM_INPUT"
+          if [ "$PM" = 'auto' ]; then
+            if [ -f "$PROJECT_PATH/pnpm-lock.yaml" ]; then
+              PM='pnpm'
+            elif [ -f "$PROJECT_PATH/yarn.lock" ]; then
+              PM='yarn'
+            elif [ -f "$PROJECT_PATH/bun.lock" ] || [ -f "$PROJECT_PATH/bun.lockb" ]; then
+              PM='bun'
+            elif [ -f "$PROJECT_PATH/package-lock.json" ] || [ -f "$PROJECT_PATH/package.json" ]; then
+              PM='npm'
+            else
+              PM='none'
+            fi
+          fi
+
+          NODE_VERSION='lts/*'
+          for nf in "$PROJECT_PATH/.nvmrc" "$PROJECT_PATH/.node-version" ".nvmrc" ".node-version"; do
+            if [ -f "$nf" ]; then
+              CANDIDATE="$(tr -d '[:space:]' < "$nf")"
+              if [ -n "$CANDIDATE" ]; then
+                NODE_VERSION="$CANDIDATE"
+                break
+              fi
+            fi
+          done
+
+          NODE_CACHE=''
+          CACHE_DEP_PATH=''
+          PNPM_VERSION=''
+          if [ "$PM" = 'npm' ] && [ -f "$PROJECT_PATH/package-lock.json" ]; then
+            NODE_CACHE='npm'
+            CACHE_DEP_PATH="$PROJECT_PATH/package-lock.json"
+          elif [ "$PM" = 'yarn' ] && [ -f "$PROJECT_PATH/yarn.lock" ]; then
+            NODE_CACHE='yarn'
+            CACHE_DEP_PATH="$PROJECT_PATH/yarn.lock"
+          elif [ "$PM" = 'pnpm' ]; then
+            if [ -f "$PROJECT_PATH/pnpm-lock.yaml" ]; then
+              NODE_CACHE='pnpm'
+              CACHE_DEP_PATH="$PROJECT_PATH/pnpm-lock.yaml"
+            fi
+            if [ ! -f "$PROJECT_PATH/package.json" ] || ! grep -q '"packageManager"[[:space:]]*:[[:space:]]*"pnpm@' "$PROJECT_PATH/package.json"; then
+              PNPM_VERSION='latest'
+            fi
+          fi
+
+          if [ -f "$PROJECT_PATH/Cargo.toml" ] && grep -q '^\[workspace\]' "$PROJECT_PATH/Cargo.toml"; then
+            RUST_WORKSPACES="$PROJECT_PATH -> target"
+          elif [ -f "$PROJECT_PATH/src-tauri/Cargo.toml" ]; then
+            RUST_WORKSPACES="$PROJECT_PATH/src-tauri -> target"
+          else
+            RUST_WORKSPACES='. -> target'
+          fi
+
+          RUST_TOOLCHAIN='stable'
+          for tf in "$PROJECT_PATH/rust-toolchain.toml" "$PROJECT_PATH/src-tauri/rust-toolchain.toml" "rust-toolchain.toml"; do
+            if [ -f "$tf" ]; then
+              CHAN="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$tf" | head -n 1 || true)"
+              if [ -n "$CHAN" ]; then
+                RUST_TOOLCHAIN="$CHAN"
+                break
+              fi
+            fi
+          done
+
+          {
+            echo "package_manager=$PM"
+            echo "node_version=$NODE_VERSION"
+            echo "node_cache=$NODE_CACHE"
+            echo "cache_dependency_path=$CACHE_DEP_PATH"
+            echo "pnpm_version=$PNPM_VERSION"
+            echo "rust_workspaces=$RUST_WORKSPACES"
+            echo "rust_toolchain=$RUST_TOOLCHAIN"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Select Xcode version (optional)
+        if: inputs.xcode_version != ''
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: ${{ inputs.xcode_version }}
+
+      - name: Ensure CocoaPods is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v pod >/dev/null 2>&1; then
+            brew install cocoapods
+          fi
+          xcodebuild -version
+          pod --version
+
+      - name: Setup pnpm
+        if: steps.detect.outputs.package_manager == 'pnpm'
+        uses: pnpm/action-setup@v6
+        with:
+          version: ${{ steps.detect.outputs.pnpm_version }}
+          package_json_file: ${{ needs.prepare.outputs.project_path }}/package.json
+
+      - name: Setup Bun
+        if: steps.detect.outputs.package_manager == 'bun'
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node.js
+        if: steps.detect.outputs.package_manager != 'none' && steps.detect.outputs.package_manager != 'bun'
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ steps.detect.outputs.node_version }}
+          cache: ${{ steps.detect.outputs.node_cache }}
+          cache-dependency-path: ${{ steps.detect.outputs.cache_dependency_path }}
+
+      - name: Install Rust toolchain with iOS targets
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.detect.outputs.rust_toolchain }}
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ steps.detect.outputs.rust_workspaces }}
+          cache-on-failure: true
+
+      - name: Install frontend dependencies (with lockfile fallback)
+        if: steps.detect.outputs.package_manager != 'none'
+        shell: bash
+        working-directory: ${{ needs.prepare.outputs.project_path }}
+        env:
+          PM: ${{ steps.detect.outputs.package_manager }}
+        run: |
+          set -euo pipefail
+          case "$PM" in
+            pnpm)
+              if [ -f pnpm-lock.yaml ]; then
+                pnpm install --frozen-lockfile || { echo "::warning::Frozen pnpm install failed; falling back to pnpm install"; pnpm install; }
+              else
+                pnpm install
+              fi
+              ;;
+            yarn)
+              if [ -f yarn.lock ]; then
+                yarn install --frozen-lockfile || { echo "::warning::Frozen yarn install failed; falling back to yarn install"; yarn install; }
+              else
+                yarn install
+              fi
+              ;;
+            bun)
+              if [ -f bun.lock ] || [ -f bun.lockb ]; then
+                bun install --frozen-lockfile || { echo "::warning::Frozen bun install failed; falling back to bun install"; bun install; }
+              else
+                bun install
+              fi
+              ;;
+            npm)
+              if [ -f package-lock.json ]; then
+                npm ci || { echo "::warning::npm ci failed; falling back to npm install"; npm install; }
+              else
+                npm install
+              fi
+              ;;
+          esac
+
+      - name: Configure iOS signing (with unsigned IPA fallback)
+        id: ios-signing
+        shell: bash
+        env:
+          IOS_ARGS_INPUT: ${{ inputs.ios_args }}
+          API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          IOS_CERT: ${{ secrets.IOS_CERTIFICATE }}
+          IOS_CERT_PW: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          DEV_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+
+          EFFECTIVE_TEAM="${DEV_TEAM:-$TEAM_ID}"
+          if [ -n "$EFFECTIVE_TEAM" ]; then
+            echo "APPLE_DEVELOPMENT_TEAM=$EFFECTIVE_TEAM" >> "$GITHUB_ENV"
+          fi
+
+          HAS_SIGNING='false'
+
+          if [ -n "$API_KEY_ID" ] && [ -n "$API_ISSUER" ] && [ -n "$API_KEY_P8" ]; then
+            KEY_PATH="$RUNNER_TEMP/AuthKey_${API_KEY_ID}.p8"
+            if printf '%s' "$API_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
+              printf '%s\n' "$API_KEY_P8" > "$KEY_PATH"
+            else
+              printf '%s' "$API_KEY_P8" | tr -d '[:space:]' | base64 -d > "$KEY_PATH"
+            fi
+            chmod 600 "$KEY_PATH"
+            {
+              echo "APPLE_API_KEY=$API_KEY_ID"
+              echo "APPLE_API_ISSUER=$API_ISSUER"
+              echo "APPLE_API_KEY_PATH=$KEY_PATH"
+              echo "API_PRIVATE_KEYS_DIR=$RUNNER_TEMP"
+            } >> "$GITHUB_ENV"
+            HAS_SIGNING='true'
+            echo "Configured iOS signing via App Store Connect API Key."
+          elif [ -n "$IOS_CERT" ] && [ -n "$IOS_CERT_PW" ]; then
+            HAS_SIGNING='true'
+            echo "Configured iOS signing via IOS_CERTIFICATE."
+          fi
+
+          FINAL_ARGS="$IOS_ARGS_INPUT"
+          IS_NON_IPA='false'
+          if printf '%s' "$FINAL_ARGS" | grep -Eq '(--archive-only|-sim\b)'; then
+            IS_NON_IPA='true'
+          fi
+
+          if [ "$HAS_SIGNING" = 'false' ] && ! printf '%s' "$FINAL_ARGS" | grep -Eq '(--no-sign|-sim\b)'; then
+            echo "::notice::No iOS signing credentials configured; falling back to unsigned IPA build (--no-sign)."
+            FINAL_ARGS="${FINAL_ARGS:+$FINAL_ARGS }--no-sign"
+          fi
+
+          {
+            echo "has_signing=$HAS_SIGNING"
+            echo "is_non_ipa=$IS_NON_IPA"
+            echo "ios_args=$FINAL_ARGS"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Initialize iOS project (if not present)
+        shell: bash
+        working-directory: ${{ needs.prepare.outputs.project_path }}
+        env:
+          PM: ${{ steps.detect.outputs.package_manager }}
+          TAURI_SCRIPT: ${{ inputs.tauri_script }}
+        run: |
+          set -euo pipefail
+
+          if [ -d "src-tauri/gen/apple" ]; then
+            echo "iOS project already initialized at src-tauri/gen/apple"
+            exit 0
+          fi
+
+          if [ -n "$TAURI_SCRIPT" ]; then
+            # shellcheck disable=SC2086
+            $TAURI_SCRIPT ios init --ci --skip-targets-install
+          elif [ "$PM" = 'pnpm' ]; then
+            pnpm exec tauri ios init --ci --skip-targets-install || pnpm dlx @tauri-apps/cli ios init --ci --skip-targets-install
+          elif [ "$PM" = 'yarn' ]; then
+            yarn tauri ios init --ci --skip-targets-install || npx -y @tauri-apps/cli ios init --ci --skip-targets-install
+          elif [ "$PM" = 'bun' ]; then
+            bunx tauri ios init --ci --skip-targets-install || bunx @tauri-apps/cli ios init --ci --skip-targets-install
+          elif [ "$PM" = 'npm' ]; then
+            npx --no-install tauri ios init --ci --skip-targets-install || npx -y @tauri-apps/cli ios init --ci --skip-targets-install
+          else
+            if ! cargo tauri --version >/dev/null 2>&1; then
+              cargo install tauri-cli --locked
+            fi
+            cargo tauri ios init --ci --skip-targets-install
+          fi
+
+      - name: Build Tauri iOS app (IPA)
+        if: steps.ios-signing.outputs.is_non_ipa == 'false'
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IOS_CERTIFICATE: ${{ secrets.IOS_CERTIFICATE }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_MOBILE_PROVISION: ${{ secrets.IOS_MOBILE_PROVISION }}
+        with:
+          projectPath: ${{ needs.prepare.outputs.project_path }}
+          tauriScript: ${{ inputs.tauri_script }}
+          mobile: ios
+          args: ${{ steps.ios-signing.outputs.ios_args }}
+          tagName: ${{ needs.prepare.outputs.release_tag }}
+          releaseName: ${{ needs.prepare.outputs.release_name }}
+          releaseBody: 'See the assets below to download and install this version.'
+          releaseDraft: ${{ needs.prepare.outputs.release_draft == 'true' }}
+          generateReleaseNotes: true
+          prerelease: false
+          uploadWorkflowArtifacts: true
+          workflowArtifactNamePattern: '[name]_[version]_[platform]_[arch]_[bundle]'
+          retryAttempts: 2
+
+      - name: Build Tauri iOS simulator / archive fallback
+        if: steps.ios-signing.outputs.is_non_ipa == 'true'
+        shell: bash
+        working-directory: ${{ needs.prepare.outputs.project_path }}
+        env:
+          PM: ${{ steps.detect.outputs.package_manager }}
+          TAURI_SCRIPT: ${{ inputs.tauri_script }}
+          IOS_ARGS: ${{ steps.ios-signing.outputs.ios_args }}
+          IOS_CERTIFICATE: ${{ secrets.IOS_CERTIFICATE }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_MOBILE_PROVISION: ${{ secrets.IOS_MOBILE_PROVISION }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          if [ -n "$TAURI_SCRIPT" ]; then
+            $TAURI_SCRIPT ios build $IOS_ARGS
+          elif [ "$PM" = 'pnpm' ]; then
+            pnpm exec tauri ios build $IOS_ARGS || pnpm dlx @tauri-apps/cli ios build $IOS_ARGS
+          elif [ "$PM" = 'yarn' ]; then
+            yarn tauri ios build $IOS_ARGS
+          elif [ "$PM" = 'bun' ]; then
+            bunx tauri ios build $IOS_ARGS
+          elif [ "$PM" = 'npm' ]; then
+            npx --no-install tauri ios build $IOS_ARGS || npx -y @tauri-apps/cli ios build $IOS_ARGS
+          else
+            cargo tauri ios build $IOS_ARGS
+          fi
+
+          mkdir -p "$RUNNER_TEMP/ios-fallback"
+          for bundle in src-tauri/gen/apple/build/*/*.app src-tauri/gen/apple/build/*.xcarchive; do
+            [ -e "$bundle" ] || continue
+            base="$(basename "$bundle")"
+            ditto -c -k --sequesterRsrc --keepParent "$bundle" "$RUNNER_TEMP/ios-fallback/${base}.zip"
+          done
+
+      - name: Upload iOS simulator / archive bundle
+        if: steps.ios-signing.outputs.is_non_ipa == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.prepare.outputs.app_name }}_${{ needs.prepare.outputs.app_version }}_ios_bundle
+          path: ${{ runner.temp }}/ios-fallback/*.zip
+          if-no-files-found: warn
+
+  publish-pages:
+    name: Publish Binaries to GitHub Pages
+    needs: [prepare, build-desktop, build-android, build-ios]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.prepare.outputs.publish_pages == 'true' &&
+      (needs.build-desktop.result == 'success' ||
+       needs.build-android.result == 'success' ||
+       needs.build-ios.result == 'success')
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url || steps.pages_fallback.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all built workflow artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: downloaded-artifacts
+
+      - name: Build GitHub Pages download portal and checksums
+        id: build-site
+        shell: bash
+        env:
+          APP_NAME: ${{ needs.prepare.outputs.app_name }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          REPO_FULL: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import datetime
+          import hashlib
+          import html
+          import json
+          import os
+          import shutil
+          from pathlib import Path
+
+          app_name = os.environ.get("APP_NAME", "Tauri App")
+          app_version = os.environ.get("APP_VERSION", "0.0.0")
+          repo_full = os.environ.get("REPO_FULL", "")
+          commit_sha = os.environ.get("COMMIT_SHA", "")
+          ref_name = os.environ.get("REF_NAME", "")
+          release_tag = os.environ.get("RELEASE_TAG", "")
+          server_url = os.environ.get("SERVER_URL", "https://github.com")
+          run_url = os.environ.get("RUN_URL", "")
+          built_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+          src_root = Path("downloaded-artifacts")
+          site_dir = Path("_site")
+          dl_dir = site_dir / "downloads"
+          if site_dir.exists():
+              shutil.rmtree(site_dir)
+          dl_dir.mkdir(parents=True, exist_ok=True)
+          (site_dir / ".nojekyll").write_text("", encoding="utf-8")
+
+          ALLOWED_SUFFIXES = (
+              ".appimage",
+              ".deb",
+              ".rpm",
+              ".dmg",
+              ".app.tar.gz",
+              ".msi",
+              ".exe",
+              ".apk",
+              ".aab",
+              ".ipa",
+              ".zip",
+              ".tar.gz",
+              ".sig",
+          )
+
+          def classify(artifact_folder: str, filename: str):
+              low_f = filename.lower()
+              low_d = artifact_folder.lower()
+              combined = f"{low_d} {low_f}"
+
+              if low_f.endswith((".apk", ".aab")) or "android" in low_d:
+                  platform = "android"
+                  label = "Android"
+              elif low_f.endswith(".ipa") or "ios" in low_d:
+                  platform = "ios"
+                  label = "iOS"
+              elif low_f.endswith((".dmg", ".app.tar.gz")) or "macos" in low_d or "darwin" in low_d:
+                  platform = "macos"
+                  label = "macOS"
+              elif low_f.endswith((".msi", ".exe")) or "windows" in low_d:
+                  platform = "windows"
+                  label = "Windows"
+              elif low_f.endswith((".appimage", ".deb", ".rpm")) or "linux" in low_d:
+                  platform = "linux"
+                  label = "Linux"
+              else:
+                  platform = "other"
+                  label = "Other"
+
+              if "universal" in combined:
+                  arch = "universal"
+              elif "arm64-sim" in combined or "aarch64-sim" in combined:
+                  arch = "arm64-sim"
+              elif "aarch64" in combined or "arm64" in combined:
+                  arch = "arm64"
+              elif "armv7" in combined or "_arm_" in combined or "-arm-" in combined:
+                  arch = "armv7"
+              elif "x86_64" in combined or "amd64" in combined or "x64" in combined:
+                  arch = "x64"
+              elif "i686" in combined or "x86" in combined:
+                  arch = "x86"
+              else:
+                  arch = "default"
+
+              if low_f.endswith(".app.tar.gz"):
+                  ext = "app.tar.gz"
+              elif low_f.endswith(".tar.gz"):
+                  ext = "tar.gz"
+              else:
+                  ext = Path(filename).suffix.lstrip(".").lower() or "bin"
+
+              return platform, label, arch, ext
+
+          def human_size(num: int) -> str:
+              for unit in ("B", "KB", "MB", "GB"):
+                  if num < 1024.0 or unit == "GB":
+                      return f"{num:.1f} {unit}" if unit != "B" else f"{num} B"
+                  num /= 1024.0
+              return f"{num} B"
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          entries = []
+          used_names = set()
+
+          if src_root.exists():
+              for file_path in sorted(src_root.rglob("*")):
+                  if not file_path.is_file():
+                      continue
+                  # Skip files inside unpacked macOS .app directories
+                  if any(part.endswith(".app") for part in file_path.parts[:-1]):
+                      continue
+                  low = file_path.name.lower()
+                  if not (low.endswith(ALLOWED_SUFFIXES) or low == "latest.json"):
+                      continue
+
+                  rel = file_path.relative_to(src_root)
+                  artifact_folder = rel.parts[0] if len(rel.parts) > 1 else ""
+                  dest_name = file_path.name
+                  if dest_name in used_names:
+                      prefix = artifact_folder.replace("/", "_")
+                      dest_name = f"{prefix}_{dest_name}" if prefix else f"dup_{len(used_names)}_{dest_name}"
+                  used_names.add(dest_name)
+
+                  dest_path = dl_dir / dest_name
+                  shutil.copy2(file_path, dest_path)
+
+                  size = dest_path.stat().st_size
+                  digest = sha256_file(dest_path)
+                  platform, label, arch, ext = classify(artifact_folder, dest_name)
+
+                  entries.append({
+                      "name": dest_name,
+                      "platform": platform,
+                      "platform_label": label,
+                      "arch": arch,
+                      "format": ext,
+                      "size": size,
+                      "size_human": human_size(size),
+                      "sha256": digest,
+                      "url": f"downloads/{dest_name}",
+                      "is_signature": low.endswith(".sig") or low == "latest.json",
+                  })
+
+          # Write SHA256SUMS.txt
+          checksum_lines = [f"{e['sha256']}  {e['name']}" for e in entries]
+          (dl_dir / "SHA256SUMS.txt").write_text("\n".join(checksum_lines) + ("\n" if checksum_lines else ""), encoding="utf-8")
+
+          # Write manifest.json
+          manifest = {
+              "app_name": app_name,
+              "version": app_version,
+              "repository": repo_full,
+              "ref": ref_name,
+              "commit": commit_sha,
+              "built_at": built_at,
+              "files": entries,
+          }
+          (dl_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+          # Group entries for HTML portal
+          order = ["macos", "windows", "linux", "android", "ios", "other"]
+          titles = {
+              "macos": "macOS",
+              "windows": "Windows",
+              "linux": "Linux",
+              "android": "Android",
+              "ios": "iOS",
+              "other": "Other Artifacts",
+          }
+          grouped = {k: [] for k in order}
+          for e in entries:
+              if not e["is_signature"]:
+                  grouped.setdefault(e["platform"], []).append(e)
+
+          sections_html = []
+          for key in order:
+              items = grouped.get(key, [])
+              if not items:
+                  continue
+              rows = []
+              for item in items:
+                  esc_name = html.escape(item["name"])
+                  esc_url = html.escape(item["url"])
+                  esc_arch = html.escape(item["arch"])
+                  esc_fmt = html.escape(item["format"].upper())
+                  esc_size = html.escape(item["size_human"])
+                  esc_sha = html.escape(item["sha256"])
+                  rows.append(
+                      f'<div class="item">'
+                      f'<div class="item-main">'
+                      f'<a class="dl-link" href="{esc_url}" download>{esc_name}</a>'
+                      f'<div class="badges"><span class="badge">{esc_fmt}</span>'
+                      f'<span class="badge">{esc_arch}</span>'
+                      f'<span class="badge">{esc_size}</span></div>'
+                      f'</div>'
+                      f'<div class="sha" title="Click to copy SHA-256" onclick="copySha(this, \'{esc_sha}\')">SHA-256: <code>{esc_sha[:16]}…</code></div>'
+                      f'</div>'
+                  )
+              sections_html.append(
+                  f'<section class="card" data-platform="{key}">'
+                  f'<h2>{html.escape(titles[key])}</h2>'
+                  f'<div class="items">{"".join(rows)}</div>'
+                  f'</section>'
+              )
+
+          if not sections_html:
+              sections_html.append('<section class="card"><p>No downloadable binaries were produced in this run.</p></section>')
+
+          repo_link = f"{server_url}/{repo_full}" if repo_full else "#"
+          manifest_json_inline = json.dumps(
+              [e for e in entries if not e["is_signature"]],
+              separators=(",", ":"),
+          ).replace("</", "<\\/")
+
+          page_html = f"""<!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <title>{html.escape(app_name)} v{html.escape(app_version)} — Downloads</title>
+            <style>
+              :root {{
+                --bg: #0b0f17; --card: #121826; --border: #243046;
+                --text: #e6edf3; --muted: #93a1b5; --accent: #3b82f6; --accent-hover: #60a5fa;
+              }}
+              @media (prefers-color-scheme: light) {{
+                :root {{
+                  --bg: #f6f8fa; --card: #ffffff; --border: #d0d7de;
+                  --text: #1f2328; --muted: #59636e; --accent: #0969da; --accent-hover: #0550ae;
+                }}
+              }}
+              * {{ box-sizing: border-box; }}
+              body {{
+                margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+                background: var(--bg); color: var(--text); line-height: 1.5;
+              }}
+              main {{ max-width: 920px; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }}
+              header {{ margin-bottom: 1.75rem; }}
+              h1 {{ margin: 0 0 0.35rem; font-size: 1.9rem; }}
+              .meta {{ color: var(--muted); font-size: 0.92rem; display: flex; flex-wrap: wrap; gap: 0.75rem 1.25rem; }}
+              .meta a {{ color: var(--accent); text-decoration: none; }}
+              .meta a:hover {{ text-decoration: underline; }}
+              #recommended {{
+                display: none; margin-bottom: 1.5rem; padding: 1.15rem 1.25rem;
+                border: 1px solid var(--accent); border-radius: 12px; background: var(--card);
+              }}
+              #recommended h2 {{ margin: 0 0 0.65rem; font-size: 1rem; color: var(--accent); text-transform: uppercase; letter-spacing: 0.04em; }}
+              .rec-btn {{
+                display: inline-block; padding: 0.55rem 1rem; margin: 0.25rem 0.5rem 0.25rem 0;
+                border-radius: 8px; background: var(--accent); color: #fff; text-decoration: none; font-weight: 600;
+              }}
+              .rec-btn:hover {{ background: var(--accent-hover); }}
+              .grid {{ display: grid; gap: 1rem; }}
+              .card {{
+                background: var(--card); border: 1px solid var(--border);
+                border-radius: 12px; padding: 1.15rem 1.25rem;
+              }}
+              .card h2 {{ margin: 0 0 0.85rem; font-size: 1.15rem; }}
+              .items {{ display: grid; gap: 0.65rem; }}
+              .item {{
+                padding: 0.75rem 0.9rem; border: 1px solid var(--border);
+                border-radius: 8px; display: flex; flex-wrap: wrap;
+                justify-content: space-between; align-items: center; gap: 0.5rem 1rem;
+              }}
+              .item-main {{ display: flex; flex-direction: column; gap: 0.3rem; }}
+              .dl-link {{ color: var(--accent); font-weight: 600; text-decoration: none; word-break: break-all; }}
+              .dl-link:hover {{ text-decoration: underline; }}
+              .badges {{ display: flex; flex-wrap: wrap; gap: 0.35rem; }}
+              .badge {{
+                font-size: 0.75rem; color: var(--muted); border: 1px solid var(--border);
+                border-radius: 999px; padding: 0.1rem 0.5rem;
+              }}
+              .sha {{ font-size: 0.8rem; color: var(--muted); cursor: pointer; user-select: all; }}
+              .sha:hover {{ color: var(--text); }}
+              footer {{ margin-top: 2rem; font-size: 0.85rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 1rem; }}
+              footer a {{ color: var(--accent); text-decoration: none; }}
+            </style>
+          </head>
+          <body>
+            <main>
+              <header>
+                <h1>{html.escape(app_name)} <span style="font-weight:400;color:var(--muted)">v{html.escape(app_version)}</span></h1>
+                <div class="meta">
+                  <span>Built {html.escape(built_at)}</span>
+                  <span>Commit <code>{html.escape(commit_sha[:7])}</code></span>
+                  <a href="{html.escape(repo_link)}">Repository</a>
+                  <a href="downloads/SHA256SUMS.txt">SHA256SUMS.txt</a>
+                  <a href="downloads/manifest.json">manifest.json</a>
+                </div>
+              </header>
+              <section id="recommended">
+                <h2>Recommended for your device</h2>
+                <div id="rec-links"></div>
+              </section>
+              <div class="grid">
+                {"".join(sections_html)}
+              </div>
+              <footer>
+                <span>Generated automatically by GitHub Actions</span>
+                <a href="{html.escape(run_url)}">Build Log</a>
+              </footer>
+            </main>
+            <script>
+              const FILES = {manifest_json_inline};
+              function copySha(el, hash) {{
+                if (navigator.clipboard) {{
+                  navigator.clipboard.writeText(hash).then(() => {{
+                    const prev = el.innerHTML;
+                    el.textContent = "Copied SHA-256!";
+                    setTimeout(() => {{ el.innerHTML = prev; }}, 1400);
+                  }});
+                }}
+              }}
+              (function detectOS() {{
+                const ua = navigator.userAgent || "";
+                let os = null;
+                if (/Android/i.test(ua)) os = "android";
+                else if (/iPhone|iPad|iPod/i.test(ua)) os = "ios";
+                else if (/Mac/i.test(ua)) os = "macos";
+                else if (/Win/i.test(ua)) os = "windows";
+                else if (/Linux/i.test(ua)) os = "linux";
+                if (!os) return;
+                const matches = FILES.filter(f => f.platform === os && !f.format.endsWith("sig"));
+                if (!matches.length) return;
+                const box = document.getElementById("recommended");
+                const links = document.getElementById("rec-links");
+                matches.slice(0, 3).forEach(f => {{
+                  const a = document.createElement("a");
+                  a.className = "rec-btn";
+                  a.href = f.url;
+                  a.setAttribute("download", "");
+                  a.textContent = `${{f.name}} (${{f.size_human}})`;
+                  links.appendChild(a);
+                }});
+                box.style.display = "block";
+              }})();
+            </script>
+          </body>
+          </html>
+          """
+          (site_dir / "index.html").write_text(page_html, encoding="utf-8")
+
+          # Write GitHub Job Summary
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              lines = [
+                  f"### {app_name} v{app_version} — GitHub Pages Binaries ({len(entries)} files)",
+                  "",
+                  "| Platform | Arch | File | Size | SHA-256 |",
+                  "| --- | --- | --- | --- | --- |",
+              ]
+              for e in entries:
+                  lines.append(
+                      f"| {e['platform_label']} | `{e['arch']}` | `{e['name']}` | {e['size_human']} | `{e['sha256'][:16]}…` |"
+                  )
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(lines) + "\n")
+
+          print(f"Prepared GitHub Pages site with {len(entries)} files in _site/")
+          PYEOF
+
+      - name: Configure GitHub Pages (Actions API)
+        id: pages
+        continue-on-error: true
+        uses: actions/configure-pages@v6
+
+      - name: Upload GitHub Pages artifact
+        id: upload-pages
+        if: steps.pages.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages (Actions API)
+        id: deployment
+        if: steps.pages.outcome == 'success' && steps.upload-pages.outcome == 'success'
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+
+      - name: Fallback deploy to gh-pages branch
+        id: pages_fallback
+        if: steps.pages.outcome != 'success' || steps.upload-pages.outcome != 'success' || steps.deployment.outcome != 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PAGES_BRANCH: ${{ inputs.pages_branch || 'gh-pages' }}
+          REPO_FULL: ${{ github.repository }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          echo "::warning::Actions-based GitHub Pages deployment was unavailable; falling back to pushing '_site' to branch '${PAGES_BRANCH}'."
+
+          STAGE_DIR="$RUNNER_TEMP/gh-pages-stage"
+          rm -rf "$STAGE_DIR"
+          cp -R _site "$STAGE_DIR"
+
+          # Git rejects individual blobs > 100 MB; skip oversized binaries with a clear notice
+          while IFS= read -r -d '' bigfile; do
+            echo "::warning::Skipping '$(basename "$bigfile")' (>95 MB) from '${PAGES_BRANCH}' branch push (enable Source: GitHub Actions in Repo Settings > Pages to host files >100 MB)."
+            rm -f "$bigfile"
+          done < <(find "$STAGE_DIR" -type f -size +95M -print0)
+
+          git -C "$STAGE_DIR" init -b "$PAGES_BRANCH"
+          git -C "$STAGE_DIR" config user.name "github-actions[bot]"
+          git -C "$STAGE_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$STAGE_DIR" add --all
+          git -C "$STAGE_DIR" commit -m "Deploy Tauri binaries v${APP_VERSION} to GitHub Pages"
+          git -C "$STAGE_DIR" push --force "https://x-access-token:${GH_TOKEN}@github.com/${REPO_FULL}.git" "HEAD:refs/heads/${PAGES_BRANCH}"
+
+          OWNER="${REPO_FULL%%/*}"
+          REPO="${REPO_FULL#*/}"
+          PAGE_URL="https://${OWNER}.github.io/${REPO}/"
+          echo "page_url=${PAGE_URL}" >> "$GITHUB_OUTPUT"
+          echo "::notice::Published binaries to branch '${PAGES_BRANCH}'. Set Repo Settings > Pages to serve from '${PAGES_BRANCH}' (or switch Source to GitHub Actions): ${PAGE_URL}"
+
+      - name: Upload GitHub Pages site backup artifact
+        if: steps.deployment.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: github-pages-site
+          path: _site
