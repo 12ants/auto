@@ -1712,7 +1712,7 @@ jobs:
                   a.className = "rec-btn";
                   a.href = f.url;
                   a.setAttribute("download", "");
-                  a.textContent = `${{f.name}} (${{f.size_human}})`;
+                  a.textContent = f.name + " (" + f.size_human + ")";
                   links.appendChild(a);
                 }});
                 box.style.display = "block";
